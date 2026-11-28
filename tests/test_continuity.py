@@ -117,7 +117,7 @@ class TestContinuity:
         with caplog.at_level("WARNING", logger="rho_tts.base_tts"):
             self.tts.generate("Hello", continuity=ContinuityConfig(previous_audio=reference(tmp_path)))
         (line,) = [r.getMessage() for r in caplog.records if "invalid" in r.getMessage()]
-        assert "audio continuity (loudness +" in line and "dB > 6.0)" in line
+        assert "audio continuity (loudness " in line and "dB > 6.0 dB)" in line
 
     def test_exhaustion_selects_closest_audio(self, tmp_path):
         tts = self.tts
@@ -220,10 +220,12 @@ class TestContinuity:
         with pytest.raises(ValueError, match="speech"):
             module.speech_level(np.zeros(16000), 16000)
 
-    def test_speaker_mismatch(self, monkeypatch):
-        # Positive samples are one speaker, negative samples another.
+    @pytest.mark.parametrize("similarity", [0.0, 0.749])
+    def test_speaker_mismatch(self, monkeypatch, similarity):
+        anchor = np.array([1.0, 0.0])
+        candidate = np.array([similarity, np.sqrt(1 - similarity**2)])
         monkeypatch.setattr(
-            module, "_features", lambda samples, rate: (np.array([1.0, 0.0] if samples.mean() > 0 else [0.0, 1.0]), -20.0)
+            module, "_features", lambda samples, rate: (anchor if samples.mean() > 0 else candidate, -20.0)
         )
         validator = module.ContinuityValidator(ContinuityConfig())
         _, speech = validator.evaluate(torch.ones(32000) * 0.1, 16000)
@@ -231,8 +233,9 @@ class TestContinuity:
         result, _ = validator.evaluate(-torch.ones(32000) * 0.1, 16000)
         assert not result["passed"]
         assert result["speaker_judged"]
-        assert result["speaker_similarity"] == 0
+        assert result["speaker_similarity"] == similarity
         assert result["loudness_difference_db"] == pytest.approx(0, abs=1e-6)
+        assert result["misses"] == [f"speaker {similarity} < 0.75"]
 
     def test_short_predecessor_is_not_the_whole_anchor(self):
         validator = module.ContinuityValidator(ContinuityConfig())
@@ -430,7 +433,11 @@ class TestVoiceConsistency:
         else:
             assert result["adjacent_pitch_difference_semitones"] == pytest.approx(-3.0)
         assert result["passed"] is passed
-        assert module.continuity_misses(result) == ([] if passed else ["pitch vs previous -3.00 st > 2.5"])
+        if passed:
+            assert result["misses"] == []
+        else:
+            magnitude = abs(result["adjacent_pitch_difference_semitones"])
+            assert result["misses"] == [f"pitch vs previous {magnitude} st > 2.5 st"]
 
     def test_brightness_jump_from_the_previous_sentence(self):
         self.level_voice(tilt_per_unit=40.0)
@@ -443,6 +450,8 @@ class TestVoiceConsistency:
         assert result["adjacent_tilt_difference_db"] == pytest.approx(-4.0)
         assert result["maximum_adjacent_tilt_difference_db"] == 3
         assert not result["passed"]
+        magnitude = abs(result["adjacent_tilt_difference_db"])
+        assert result["misses"] == [f"tilt vs previous {magnitude} dB > 3 dB"]
 
     def test_adjacent_check_follows_a_restored_window(self):
         self.level_voice()
@@ -462,8 +471,10 @@ class TestVoiceConsistency:
         self.accepted(validator)
         result, _ = validator.evaluate(torch.ones(32000) * 0.1, 16000)
         assert result["passed"] and result["pitch_difference_semitones"] is None
+        assert result["misses"] == []
         result, _ = validator.evaluate(torch.ones(32000) * 0.1, 16000)
         assert result["unvoiced"] and not result["passed"]
+        assert result["misses"] == ["unvoiced"]
 
     def test_reference_anchors_pitch_until_speech_fills_the_window(self, tmp_path):
         voice = tmp_path / "voice.wav"

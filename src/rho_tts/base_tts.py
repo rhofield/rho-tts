@@ -23,7 +23,7 @@ import torch
 import torchaudio
 
 from .cancellation import CancellationToken, CancelledException
-from .continuity import ContinuityConfig, ContinuityValidator, continuity_misses
+from .continuity import ContinuityConfig, ContinuityValidator
 from .exceptions import AudioGenerationError, FormatConversionError, ValidationError
 from .provider_info import ProviderInfo
 from .result import GenerationResult
@@ -1063,8 +1063,7 @@ class BaseTTS(ABC):
                             if not is_voice_ok:
                                 reasons.append(f"drift={drift_prob}")
                             if not continuity_ok:
-                                reasons.append("audio continuity ("
-                                               + ", ".join(continuity_misses(comparison)) + ")")
+                                reasons.append(f"audio continuity ({', '.join(comparison['misses'])})")
                             if is_text_ok is False:
                                 reasons.append(f"text={text_sim:.3f}")
                             logger.warning(

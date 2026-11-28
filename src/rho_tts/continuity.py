@@ -163,36 +163,6 @@ def _read(path):
     return _speech(samples, rate)
 
 
-# (value, limit, label, unit) for the comparison fields judged against a limit by magnitude.
-_LIMITED = (
-    ("loudness_difference_db", "maximum_loudness_difference_db", "loudness", "dB"),
-    ("pitch_difference_semitones", "maximum_pitch_difference_semitones", "pitch vs anchor", "st"),
-    ("tilt_difference_db", "maximum_tilt_difference_db", "tilt vs anchor", "dB"),
-    ("adjacent_pitch_difference_semitones", "maximum_adjacent_pitch_difference_semitones", "pitch vs previous", "st"),
-    ("adjacent_tilt_difference_db", "maximum_adjacent_tilt_difference_db", "tilt vs previous", "dB"),
-)
-
-
-def continuity_misses(comparison):
-    """The metrics of a :meth:`ContinuityValidator.evaluate` comparison past their limits.
-
-    e.g. ``['pitch vs previous -2.50 st > 2.0']``; empty when it passed.
-    """
-    if not comparison or comparison.get("passed", True):
-        return []
-    misses = []
-    minimum = comparison.get("minimum_speaker_similarity")
-    if comparison.get("speaker_judged") and minimum is not None and comparison["speaker_similarity"] < minimum:
-        misses.append(f"speaker {comparison['speaker_similarity']:.2f} < {minimum}")
-    for value, limit, label, unit in _LIMITED:
-        if comparison.get(value) is not None and comparison.get(limit) is not None \
-                and abs(comparison[value]) > comparison[limit]:
-            misses.append(f"{label} {comparison[value]:+.2f} {unit} > {comparison[limit]}")
-    if comparison.get("unvoiced"):
-        misses.append("unvoiced")
-    return misses or [f"score {comparison.get('score', 0):.3f}"]
-
-
 class ContinuityValidator:
     """Call-local validator with explicit advancement after candidate selection.
 
@@ -258,10 +228,11 @@ class ContinuityValidator:
             embedding, level = _features(speech, _RATE)
             anchor, anchor_level, anchor_seconds, anchor_voice = self._anchors()
             if anchor is None:
-                return dict(passed=True, reason="First segment; no predecessor", score=0.0), speech
+                return dict(passed=True, reason="First segment; no predecessor", score=0.0, misses=[]), speech
             cfg = self.config
             similarity = float(np.clip(np.dot(anchor, embedding), -1, 1))
-            judged = speech_seconds(speech, _RATE) >= MIN_SPEAKER_SECONDS
+            active_seconds = speech_seconds(speech, _RATE)
+            judged = active_seconds >= MIN_SPEAKER_SECONDS
             difference = abs(level - anchor_level) if anchor_level is not None else None
             voice = voice_features(speech)
             pitch = tilt = None
@@ -278,21 +249,36 @@ class ContinuityValidator:
                 if voice["tilt_db"] is not None and last and last["tilt_db"] is not None:
                     adjacent_tilt = voice["tilt_db"] - last["tilt_db"]
 
-            def miss(value, limit):
-                return max(0, abs(value) - limit) / limit if value is not None and limit is not None else 0.0
-            # Half a second of speech with no voiced frame at all is whispered or broken.
-            unvoiced = voice["voiced_seconds"] == 0 and speech_seconds(speech, _RATE) >= 0.5
+            misses = []
+
+            def maximum_miss(value, limit, label, unit):
+                if value is None or limit is None:
+                    return 0.0
+                magnitude = abs(value)
+                deficit = max(0, magnitude - limit) / limit
+                if deficit:
+                    misses.append(f"{label} {magnitude} {unit} > {limit} {unit}")
+                return deficit
+
+            speaker_deficit = max(0, cfg.min_similarity - similarity) / cfg.min_similarity if judged else 0.0
+            if speaker_deficit:
+                misses.append(f"speaker {similarity} < {cfg.min_similarity}")
             score = (
-                (max(0, cfg.min_similarity - similarity) / cfg.min_similarity if judged else 0.0)
-                + max(0, (difference or 0.0) - cfg.max_loudness_db) / cfg.max_loudness_db
-                + max(0, abs(pitch or 0.0) - cfg.max_pitch_semitones) / cfg.max_pitch_semitones
-                + max(0, abs(tilt or 0.0) - cfg.max_tilt_db) / cfg.max_tilt_db
-                + miss(adjacent_pitch, cfg.max_adjacent_pitch_semitones)
-                + miss(adjacent_tilt, cfg.max_adjacent_tilt_db)
-                + float(unvoiced)
+                speaker_deficit
+                + maximum_miss(difference, cfg.max_loudness_db, "loudness", "dB")
+                + maximum_miss(pitch, cfg.max_pitch_semitones, "pitch vs anchor", "st")
+                + maximum_miss(tilt, cfg.max_tilt_db, "tilt vs anchor", "dB")
+                + maximum_miss(adjacent_pitch, cfg.max_adjacent_pitch_semitones, "pitch vs previous", "st")
+                + maximum_miss(adjacent_tilt, cfg.max_adjacent_tilt_db, "tilt vs previous", "dB")
             )
+            # Half a second of speech with no voiced frame at all is whispered or broken.
+            unvoiced = voice["voiced_seconds"] == 0 and active_seconds >= 0.5
+            if unvoiced:
+                score += 1.0
+                misses.append("unvoiced")
             return dict(
                 passed=score == 0,
+                misses=misses,
                 speaker_similarity=similarity,
                 speaker_judged=judged,
                 loudness_difference_db=difference,
