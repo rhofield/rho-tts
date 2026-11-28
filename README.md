@@ -365,6 +365,35 @@ The config path can also be set via the `RHO_TTS_CONFIG` environment variable.
 - **Voices** — Upload reference audio and transcripts to create reusable voice profiles (stored in `~/.rho_tts/voices/`).
 - **Models** — Configure TTS providers with custom thresholds and parameters.
 
+## Post-processing
+
+`rho_tts.postprocess` runs configurable steps over generated audio (`pip install rho-tts[postprocess]`):
+
+```python
+import soundfile as sf
+from rho_tts.postprocess import build_chain
+
+chain = build_chain([
+    {"step": "trim_pauses", "max_pause_s": 2.0},
+    {"step": "phrase_level", "target_db": -27},
+    {"step": "resemble_enhance", "python": "~/.rho_tts/enhance/bin/python",
+     "run_dir": "~/.rho_tts/enhance/enhancer_stage2", "lambd": 0.5},
+])
+audio, rate = sf.read("take.wav", dtype="float32")
+clean, reports = chain(audio, rate)      # or chain.apply_file("take.wav", "clean.wav")
+```
+
+| Step | Does | Main parameters |
+|---|---|---|
+| `trim_pauses` | Shortens mid-speech stalls | `max_pause_s`, `keep_pause_s` |
+| `phrase_level` | Evens loudness phrase by phrase, bounded, without gain riding | `target_db`, `gain_limit_db`, `chunk_s` |
+| `deepfilter` | DeepFilterNet noise suppression (needs `ffmpeg` and the `deep-filter` binary) | `executable`, `attenuation_db` |
+| `resemble_enhance` | Rebuilds a rough or hoarse voice (runs under its own interpreter) | `python`, `run_dir`, `lambd` |
+
+`chain.identity()` returns each step's name, version and parameters, without local paths, for use as a cache key. To add a step, subclass `Step` as a dataclass with `name` and `version`, implement `apply(samples, rate) -> (samples, report)`, and decorate it with `@register`.
+
+`rho_tts.postprocess.quality` scores voice quality with UTMOS on 2 s windows. Use `take_score` to rank takes and `listen_spans` to find stretches worth listening to.
+
 ## Cancellation
 
 For long-running generation in web servers or UIs:

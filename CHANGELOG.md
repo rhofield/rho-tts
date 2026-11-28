@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `rho_tts.postprocess`: post-processing steps run as a configurable chain. `build_chain([{"step": "phrase_level", "target_db": -27}, ...])` returns a `Chain`; calling it on mono float32 audio returns the audio and one report per step. `Chain.identity()` gives each step's name, version and parameters, so callers can cache on it. Local paths (interpreters, weights, binaries) are left out of the identity. Steps:
+  - `trim_pauses` shortens pauses over `max_pause_s` (default 2 s) to `keep_pause_s` (0.7 s), crossfaded.
+  - `phrase_level` moves each phrase toward `target_db` (default −27 dB) in chunks of about 1.5 s, with the gain gliding between chunks and limited to ±6 dB. It replaces compressor or `loudnorm` gain riding, which flattened pauses and lifted the noise between words.
+  - `deepfilter` runs DeepFilterNet through its binary at 48 kHz.
+  - `resemble_enhance` runs Resemble Enhance under its own interpreter, because it pins torch 2.1 and deepspeed. On Breeze narration it reduced the rough, hoarse stretches by ear.
+  Both enhancers keep the sample rate and length, so word timings measured beforehand still hold. Install with the `postprocess` extra.
+- `rho_tts.postprocess.quality`: UTMOS22 voice-quality scores on 2 s windows, for ranking takes (`take_score`, the mean of the worst 20%) and marking stretches to listen to (`listen_spans`). Windows that are mostly pause are skipped, because UTMOS rates pauses as very bad speech.
 - `min_segment_chars` (Breeze option, default 0 = off): after sentence splitting, a segment shorter than this joins the next one, and a short final segment joins the previous one, never past `max_chars_per_segment`. "Here's a puzzle." spoken alone had 0.24 s of voiced audio. That was too little for continuity to measure pitch or speaker, and a take about 4 semitones high was accepted.
 - `ContinuityConfig.max_adjacent_pitch_semitones` and `max_adjacent_tilt_db` (default `None` = off): also limit the pitch and brightness jump from the most recently accepted clip on its own. The window check lets each sentence sit on either side of the window, so neighbours could differ by twice its limits (up to 6 semitones or 10 dB) and sound stitched together. Misses count toward the fallback ranking. Evidence reports `adjacent_pitch_difference_semitones`, `adjacent_tilt_difference_db` and both limits.
 
