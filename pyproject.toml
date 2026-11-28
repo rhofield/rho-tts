@@ -70,6 +70,10 @@ validation = [
     "librosa>=0.10",
     "setuptools<82",
 ]
+# Post-processing steps (rho_tts.postprocess). Enhancers run external
+# programs: deepfilter needs ffmpeg and a deep-filter binary, resemble_enhance
+# an interpreter with resemble-enhance installed (see ResembleEnhance).
+postprocess = ["soundfile>=0.13", "librosa>=0.10"]
 ui = [
     "gradio>=4.0",
 ]
