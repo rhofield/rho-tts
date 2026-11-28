@@ -1063,7 +1063,7 @@ class BaseTTS(ABC):
                             if not is_voice_ok:
                                 reasons.append(f"drift={drift_prob}")
                             if not continuity_ok:
-                                reasons.append("audio continuity")
+                                reasons.append(f"audio continuity ({', '.join(comparison['misses'])})")
                             if is_text_ok is False:
                                 reasons.append(f"text={text_sim:.3f}")
                             logger.warning(
