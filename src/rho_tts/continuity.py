@@ -163,6 +163,36 @@ def _read(path):
     return _speech(samples, rate)
 
 
+# (value, limit, label, unit) for the comparison fields judged against a limit by magnitude.
+_LIMITED = (
+    ("loudness_difference_db", "maximum_loudness_difference_db", "loudness", "dB"),
+    ("pitch_difference_semitones", "maximum_pitch_difference_semitones", "pitch vs anchor", "st"),
+    ("tilt_difference_db", "maximum_tilt_difference_db", "tilt vs anchor", "dB"),
+    ("adjacent_pitch_difference_semitones", "maximum_adjacent_pitch_difference_semitones", "pitch vs previous", "st"),
+    ("adjacent_tilt_difference_db", "maximum_adjacent_tilt_difference_db", "tilt vs previous", "dB"),
+)
+
+
+def continuity_misses(comparison):
+    """The metrics of a :meth:`ContinuityValidator.evaluate` comparison past their limits.
+
+    e.g. ``['pitch vs previous -2.50 st > 2.0']``; empty when it passed.
+    """
+    if not comparison or comparison.get("passed", True):
+        return []
+    misses = []
+    minimum = comparison.get("minimum_speaker_similarity")
+    if comparison.get("speaker_judged") and minimum is not None and comparison["speaker_similarity"] < minimum:
+        misses.append(f"speaker {comparison['speaker_similarity']:.2f} < {minimum}")
+    for value, limit, label, unit in _LIMITED:
+        if comparison.get(value) is not None and comparison.get(limit) is not None \
+                and abs(comparison[value]) > comparison[limit]:
+            misses.append(f"{label} {comparison[value]:+.2f} {unit} > {comparison[limit]}")
+    if comparison.get("unvoiced"):
+        misses.append("unvoiced")
+    return misses or [f"score {comparison.get('score', 0):.3f}"]
+
+
 class ContinuityValidator:
     """Call-local validator with explicit advancement after candidate selection.
 

@@ -112,6 +112,13 @@ class TestContinuity:
         assert report["segments"][0]["selected_attempt"] == 2
         assert [a["passed"] for a in report["segments"][0]["attempts"]] == [False, True]
 
+    def test_retry_log_names_the_failed_continuity_metric(self, tmp_path, caplog):
+        candidates(self.tts, [0.8, 0.1])
+        with caplog.at_level("WARNING", logger="rho_tts.base_tts"):
+            self.tts.generate("Hello", continuity=ContinuityConfig(previous_audio=reference(tmp_path)))
+        (line,) = [r.getMessage() for r in caplog.records if "invalid" in r.getMessage()]
+        assert "audio continuity (loudness +" in line and "dB > 6.0)" in line
+
     def test_exhaustion_selects_closest_audio(self, tmp_path):
         tts = self.tts
         candidates(tts, [0.8, 0.3, 0.6])
@@ -423,6 +430,7 @@ class TestVoiceConsistency:
         else:
             assert result["adjacent_pitch_difference_semitones"] == pytest.approx(-3.0)
         assert result["passed"] is passed
+        assert module.continuity_misses(result) == ([] if passed else ["pitch vs previous -3.00 st > 2.5"])
 
     def test_brightness_jump_from_the_previous_sentence(self):
         self.level_voice(tilt_per_unit=40.0)
