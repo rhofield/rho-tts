@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Callable, ClassVar
 
 import numpy as np
@@ -87,9 +88,10 @@ class Chain:
         processed, reports = self(audio.mean(axis=1), rate, cancel=cancel)
         out = np.repeat(processed[:, None], audio.shape[1], axis=1)
         destination = Path(destination)
-        staged = destination.with_name(destination.name + ".partial.wav")
-        sf.write(staged, out, rate, subtype=subtype)
-        staged.replace(destination)
+        with TemporaryDirectory(dir=destination.parent) as staging_dir:
+            staged = Path(staging_dir) / "audio.wav"
+            sf.write(staged, out, rate, subtype=subtype)
+            staged.replace(destination)
         return reports
 
 

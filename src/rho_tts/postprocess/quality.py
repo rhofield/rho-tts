@@ -16,12 +16,17 @@ lower even where listeners preferred it, so compare like with like.
 Needs torch, librosa and soundfile; the model downloads on first use.
 """
 
+import json
 import threading
+from os import fstat
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
-QUALITY_VERSION = 'utmos22-strong-v2'
+from ._levels import centered_frame_db, speech_threshold_db
+
+QUALITY_VERSION = 'utmos22-strong-v3'
 HUB_REPO = 'tarepan/SpeechMOS:v1.2.0'
 WINDOW_S = 2.0
 STEP_S = .5
@@ -57,28 +62,41 @@ def _load():
 
 def window_scores(samples, rate):
     """[(start seconds, UTMOS)] for each 2 s window of mono ``samples`` holding sound."""
-    import librosa
-    import torch
     samples = np.asarray(samples, dtype=np.float32)
     if samples.ndim > 1:
         samples = samples.mean(axis=1)
     if rate != RATE:
+        import librosa
+
         samples = librosa.resample(samples, orig_sr=rate, target_sr=RATE)
     width, step, hop = int(WINDOW_S * RATE), int(STEP_S * RATE), int(.02 * RATE)
     if len(samples) < hop * 2:
         return []
-    db = 20 * np.log10(librosa.feature.rms(y=samples, frame_length=2 * hop, hop_length=hop)[0] + 1e-9)
-    speech = db > np.percentile(db, 90) - SPEECH_RANGE_DB
-    starts = range(0, max(1, len(samples) - width + 1), step)
-    windows = [(start, samples[start:start + width]) for start in starts
-               if speech[start // hop:(start + width) // hop].mean() >= MIN_SPEECH_SHARE]
-    if not windows:
+    db = centered_frame_db(samples, hop)
+    speech = db >= speech_threshold_db(db, SPEECH_RANGE_DB)
+    last_start = max(0, len(samples) - width)
+    starts = list(range(0, last_start + 1, step))
+    if starts[-1] != last_start:
+        starts.append(last_start)
+
+    speech_starts = []
+    for start in starts:
+        end = min(start + width, len(samples))
+        first_frame = (start + hop - 1) // hop
+        end_frame = (end + hop - 1) // hop
+        if speech[first_frame:end_frame].mean() >= MIN_SPEECH_SHARE:
+            speech_starts.append(start)
+    if not speech_starts:
         return []
+
+    import torch
+
     model = _load()
     scores = []
     with torch.inference_mode():
-        for start, window in windows:
-            scores.append((round(start / RATE, 2), round(float(model(torch.from_numpy(window)[None], RATE)), 3)))
+        for start in speech_starts:
+            window = samples[start:start + width]
+            scores.append((start / RATE, round(float(model(torch.from_numpy(window)[None], RATE)), 3)))
     return scores
 
 
@@ -90,21 +108,35 @@ def take_score(scores):
     return round(float(np.mean(values[:max(1, int(np.ceil(len(values) * WORST_FRACTION)))])), 3)
 
 
+def _file_stamp(source):
+    stat = fstat(source.fileno())
+    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+
 def score_file(path):
     """``dict(version, score, windows)`` for an audio file, cached beside it."""
-    import json
-
     import soundfile as sf
+
     path = Path(path)
     cache = path.with_name(path.name + '.quality.json')
-    if cache.is_file():
-        data = json.loads(cache.read_text())
-        if data.get('version') == QUALITY_VERSION:
-            return data
-    samples, rate = sf.read(path, dtype='float32')
-    windows = window_scores(samples, rate)
-    data = dict(version=QUALITY_VERSION, score=take_score(windows), windows=windows)
-    cache.write_text(json.dumps(data))
+    # Identify the same file that soundfile decodes, even if the path is replaced.
+    with path.open("rb") as source:
+        stamp = _file_stamp(source)
+        try:
+            cached = json.loads(cache.read_text(encoding="utf-8"))
+        except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
+            cached = None
+        if isinstance(cached, dict) and cached.get("version") == QUALITY_VERSION and cached.get("source") == stamp:
+            return dict(version=QUALITY_VERSION, score=cached["score"], windows=[tuple(w) for w in cached["windows"]])
+
+        samples, rate = sf.read(source, dtype="float32")
+        windows = window_scores(samples, rate)
+        data = dict(version=QUALITY_VERSION, score=take_score(windows), windows=windows)
+        if _file_stamp(source) == stamp:
+            with TemporaryDirectory(dir=cache.parent) as staging_dir:
+                staged = Path(staging_dir) / "quality.json"
+                staged.write_text(json.dumps(dict(data, source=stamp)), encoding="utf-8")
+                staged.replace(cache)
     return data
 
 

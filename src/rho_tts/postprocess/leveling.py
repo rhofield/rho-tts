@@ -14,6 +14,7 @@ import dataclasses
 
 import numpy as np
 
+from ._levels import centered_frame_db
 from .base import Step, register
 
 HOP_S = .02
@@ -81,10 +82,8 @@ class PhraseLevel(Step):
     peak_limit: float = .98
 
     def apply(self, samples, rate):
-        import librosa
-
         hop = int(HOP_S * rate)
-        db = 20 * np.log10(librosa.feature.rms(y=samples, frame_length=2 * hop, hop_length=hop)[0] + 1e-9)
+        db = centered_frame_db(samples, hop)
         floor = float(np.percentile(db, 90) - 30)
         runs = phrases(db, floor, gap_s=self.gap_s, min_phrase_s=self.min_phrase_s,
                        noise_margin_db=self.noise_margin_db)

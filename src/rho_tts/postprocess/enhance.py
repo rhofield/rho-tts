@@ -8,7 +8,9 @@ word alignments, still hold after it.
 from __future__ import annotations
 
 import dataclasses
+import shutil
 import subprocess
+from os.path import expanduser
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -45,6 +47,14 @@ def _run(args, what, timeout):
         raise RuntimeError(f"{what} failed: {result.stderr[-1500:]}")
 
 
+def _find_executable(command, what):
+    command = expanduser(command)
+    executable = shutil.which(command)
+    if executable is None:
+        raise FileNotFoundError(f"{what} is missing or not executable: {command}")
+    return Path(executable).absolute()
+
+
 @register
 @dataclasses.dataclass
 class DeepFilter(Step):
@@ -61,9 +71,7 @@ class DeepFilter(Step):
     def apply(self, samples, rate):
         import soundfile as sf
 
-        binary = Path(self.executable).expanduser()
-        if not binary.is_file():
-            raise FileNotFoundError(f"DeepFilterNet executable is missing: {binary}")
+        binary = _find_executable(self.executable, "DeepFilterNet executable")
         with TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             source, upsampled, out_dir = tmp / "source.wav", tmp / "narration.wav", tmp / "enhanced"
@@ -116,10 +124,10 @@ class ResembleEnhance(Step):
     def apply(self, samples, rate):
         import soundfile as sf
 
-        python, weights = Path(self.python).expanduser(), Path(self.run_dir).expanduser()
-        for path, what in ((python, "Python"), (weights, "weights")):
-            if not path.exists():
-                raise FileNotFoundError(f"Resemble Enhance {what} is missing: {path}")
+        python = _find_executable(self.python, "Resemble Enhance Python")
+        weights = Path(self.run_dir).expanduser()
+        if not weights.exists():
+            raise FileNotFoundError(f"Resemble Enhance weights are missing: {weights}")
         worker = Path(__file__).with_name("resemble_worker.py")
         with TemporaryDirectory() as tmp:
             source, enhanced_path = Path(tmp) / "source.wav", Path(tmp) / "enhanced.wav"

@@ -6,9 +6,10 @@ import dataclasses
 
 import numpy as np
 
+from ._levels import speech_threshold_db
 from .base import Step, register
 
-# A frame is quiet this far under the speech level (90th percentile frame).
+# A frame is quiet this far under the estimated speech level.
 QUIET_DB = 30.0
 
 
@@ -19,7 +20,7 @@ def quiet_frames(samples, rate, window_s=.03):
     if not frames:
         return np.zeros(0, dtype=bool), window
     power = 10 * np.log10(np.mean(samples[:frames * window].reshape(frames, window) ** 2, axis=1) + 1e-12)
-    return power < np.percentile(power, 90) - QUIET_DB, window
+    return power < speech_threshold_db(power, QUIET_DB), window
 
 
 def quiet_runs(samples, rate, window_s=.03):
@@ -71,7 +72,7 @@ class TrimPauses(Step):
     """
 
     name = "trim_pauses"
-    version = "trim-pauses-v1"
+    version = "trim-pauses-v2"
     max_pause_s: float = 2.0
     keep_pause_s: float = .7
     crossfade_s: float = .02
