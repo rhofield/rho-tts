@@ -294,10 +294,12 @@ class Worker:
             if msg_type == SHUTDOWN:
                 logger.info("Shutdown received")
                 break
-            elif msg_type == "breeze_candidate":
+            elif msg_type in ("breeze_candidate", "breeze_validate_audio"):
                 try:
-                    from ..finetuning.worker import candidate
-                    evidence = candidate(self._tts, **msg["request"])
+                    from ..finetuning.worker import candidate, validate_audio
+
+                    operation = candidate if msg_type == "breeze_candidate" else validate_audio
+                    evidence = operation(self._tts, **msg["request"])
                     self._write(RESULT, evidence=evidence)
                 except Exception as exc:
                     self._write_generation_error(exc)

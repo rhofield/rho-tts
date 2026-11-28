@@ -69,6 +69,8 @@ def generation_manifest(provider, texts, *, job_id=None, job_seed=None, continui
                               if model is not None and hasattr(model, 'depth_decoder') else None))
     if hasattr(provider, "adapter_sha256"):
         model_identity["adapter_sha256"] = provider.adapter_sha256
+    if getattr(provider, "adapter_manifest_sha256", None):
+        model_identity["adapter_manifest_sha256"] = provider.adapter_manifest_sha256
     constructor: dict[str, Any] = {}
     if getattr(provider, "adapter_path", None):
         constructor["adapter_path"] = str(provider.adapter_path)

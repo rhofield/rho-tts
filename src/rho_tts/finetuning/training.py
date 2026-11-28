@@ -3,6 +3,7 @@
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -94,12 +95,23 @@ def export_rows(dataset, out, arm):
             if arm != "feasibility":
                 row.update(
                     reference_audio=str(ref),
-                    reference_text=transcript.read_text(),
+                    reference_text=transcript.read_bytes().decode("utf-8"),
                     instruction=NEUTRAL if arm == "B" else item["instruction"],
                     teacher_instruction=item["instruction"],
                 )
             records.append(row)
         write_rows(out / f"{split}.jsonl", records)
+
+
+def resume_checkpoint(fit):
+    # The trainer refuses to overwrite a partial checkpoint after an interrupted save.
+    partials = list(fit.glob("checkpoint-step-*.partial"))
+    if partials:
+        interrupted = Path(tempfile.mkdtemp(prefix="interrupted-checkpoints-", dir=fit))
+        for partial in partials:
+            partial.rename(interrupted / partial.name)
+    checkpoints = sorted(fit.glob("checkpoint-step-*/checkpoint-receipt.json"))
+    return checkpoints[-1].parent if checkpoints else None
 
 
 def train(dataset, run_root, config, feasibility=False, cancel=None):
@@ -213,8 +225,8 @@ def train(dataset, run_root, config, feasibility=False, cancel=None):
                 (out / "prepared/cache").rename(cache)
             fit = out / "fit"
             if not (fit / "training-receipt.json").exists():
-                checkpoints = sorted(fit.glob("checkpoint-step-*/checkpoint-receipt.json"))
-                resume = ["--resume-checkpoint", checkpoints[-1].parent] if checkpoints else []
+                checkpoint = resume_checkpoint(fit)
+                resume = ["--resume-checkpoint", checkpoint] if checkpoint else []
                 launch(
                     "training.real_lora",
                     "--model-root",

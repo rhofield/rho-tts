@@ -32,6 +32,8 @@ rho-tts finetune freeze "$JOB"
 
 JOB is the ID printed by plan. Review each eligible retained WAV for exact words, delivery, clicks, noise, truncation and unintended pauses. Reject mismatches explicitly. Eligible clips without a decision block freezing. Failed validator dependencies stop generation so the operator can fix the installation and resume. Failed measured checks allow up to three seeded attempts. Completed candidate directories survive cancellation and restart. All attempts stay in the local job. The portable training bundle contains selected evidence and rejection decisions.
 
+When Studio applies noise cleanup or loudness leveling, it checks the processed WAV again for signal quality, transcript accuracy, speaker similarity and accent drift. If a check fails, adjust the processing options and retry. The bundle records the checks and hashes for both the reviewed original and the processed WAV.
+
 ## Train locally or remotely
 
 Freeze the [evaluation protocol](evaluation-protocol.md) before comparative training. B and C receive the same reference, target recordings and optimisation settings. B receives a fixed neutral direction during training. C uses the recorded teacher instruction. The paired probe fits two reviewed renditions of one text, reports correct/swapped likelihood gaps for the base and adapted model, and blocks C if the registered gap is missed.
@@ -53,7 +55,7 @@ rho-tts finetune train-bundle "$EXPORT/dataset" "$EXPORT/runs" --trainer "$TRAIN
 
 Return runs/inputs.json and the two runs/{B,C}/model/ directories to the same relative locations in the local job. Retain trainer receipts and checkpoints on the authorised host for reproducibility. Remove temporary cloud copies according to the speaker's retention agreement.
 
-Use `rho-tts finetune cancel "$JOB"` to request cancellation and rerun the same stage to resume. For standalone remote training, interrupt the process and rerun with the same paths, dataset and settings. Only complete checkpoints are eligible for resume. Use a new run directory when changing configuration.
+Use `rho-tts finetune cancel "$JOB"` to request cancellation and rerun the same stage to resume. For standalone remote training, interrupt the process and rerun with the same paths, dataset and settings. Training resumes from the latest complete checkpoint and archives interrupted checkpoint writes. Use a new run directory when changing configuration.
 
 ## Register and roll back
 

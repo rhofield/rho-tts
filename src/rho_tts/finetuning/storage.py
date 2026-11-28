@@ -1,5 +1,6 @@
 """Versioned job files and atomic local transactions."""
 
+import errno
 import hashlib
 import json
 import os
@@ -12,6 +13,7 @@ BASE = "ee9fc7cf3ea481e1b1cb3a0aef13038efbb68fb5"
 TRAINER = "7d87c54fbf346cfe31d9786aad5a2918e08f1c7d"
 ROOT = Path.home() / ".rho_tts" / "finetuning"
 NEUTRAL = "Speak clearly and naturally."
+REQUIRED_CHECKS = ("speaker_passed", "stt_passed", "accent_passed", "audio_passed")
 
 
 def digest(path):
@@ -70,7 +72,7 @@ def transaction(dest):
 
 
 @contextmanager
-def lock(root):
+def lock(root, *, blocking=True):
     # Closing the handle releases the OS lock even if the job process exits.
     with (root / ".lock").open("a+b") as handle:
         if os.name == "nt":
@@ -80,11 +82,17 @@ def lock(root):
                 handle.write(b"0")
                 handle.flush()
             handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                if not blocking and exc.errno in (errno.EACCES, errno.EAGAIN):
+                    raise BlockingIOError from exc
+                raise
         else:
             import fcntl
 
-            fcntl.flock(handle, fcntl.LOCK_EX)
+            flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+            fcntl.flock(handle, flags)
         yield
 
 
@@ -117,7 +125,7 @@ def verify_bundle(root):
                 or qc["style_review"] != "accepted"
                 or any(
                     qc[key] is not True
-                    for key in ("accepted", "speaker_passed", "stt_passed", "accent_passed", "audio_passed")
+                    for key in ("accepted", *REQUIRED_CHECKS)
                 )
             ):
                 raise ValueError("Invalid frozen training row")
@@ -139,6 +147,12 @@ def verify_bundle(root):
                     or acceptance["review"]["audio_sha256"] != raw_hash
                 ):
                     raise ValueError("Processing provenance does not match the reviewed audio")
+                processed = acceptance.get("processed_audio")
+                if processed is not None and (
+                    processed["audio_sha256"] != row["audio_sha256"]
+                    or any(processed[key] is not True for key in REQUIRED_CHECKS)
+                ):
+                    raise ValueError("Processed audio does not match its passing checks")
             if row["audio_sha256"] in seen_audio or row["sample_id"] in seen_ids:
                 raise ValueError("Duplicate training sample")
             seen_audio.add(row["audio_sha256"])

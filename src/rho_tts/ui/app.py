@@ -101,8 +101,10 @@ def _build_app(state: AppState, multi_user: bool = False, local_training: bool =
                         interactive=True,
                     )
                     _initial_voice_choices = callbacks.voice_choices_for_model(state.config, _initial_model_id)
+                    _initial_voice_id = _initial_voice_choices[0][1] if _initial_voice_choices else None
                     voice_dd = gr.Dropdown(
                         choices=_initial_voice_choices,
+                        value=_initial_voice_id,
                         label="Voice",
                         interactive=True,
                     )
@@ -119,7 +121,7 @@ def _build_app(state: AppState, multi_user: bool = False, local_training: bool =
                     def preset_name(prompt):
                         return next((name for name, text in directions.items() if text == prompt), "Custom")
 
-                    initial = callbacks.load_model_voice_params(state, None, _initial_model_id)
+                    initial = callbacks.load_model_voice_params(state, _initial_voice_id, _initial_model_id)
                     with gr.Row():
                         direction = gr.Dropdown(
                             label="Delivery", choices=[*directions, "Custom"], value=preset_name(initial[6]),
@@ -231,7 +233,7 @@ def _build_app(state: AppState, multi_user: bool = False, local_training: bool =
                 cfg = _cfg(session)
                 choices = callbacks.voice_choices_for_model(cfg, model_id)
                 valid_ids = {c[1] for c in choices}
-                new_voice_id = voice_id if voice_id in valid_ids else None
+                new_voice_id = voice_id if voice_id in valid_ids else choices[0][1] if choices else None
                 rows, mapping_label_val = callbacks.load_phonetic_mapping(
                     state, new_voice_id, model_id, config=cfg,
                 )
@@ -303,6 +305,7 @@ def _build_app(state: AppState, multi_user: bool = False, local_training: bool =
                 inputs=[model_dd, voice_dd, text_input, params_speed, params_pitch, format_dd, session_state,
                         params_instruction, params_cfg_scale],
                 outputs=[audio_out, status_box],
+                concurrency_id="tts",
                 concurrency_limit=1,
             )
 

@@ -46,6 +46,23 @@ class TestVenvManager:
 
         assert result == mgr.python
 
+    def test_breeze_worker_refreshes_previous_finetuning_protocol(self, tmp_path):
+        mgr = VenvManager("breeze", venvs_root=tmp_path)
+        marker = tmp_path / "breeze" / MARKER_FILE
+        marker.parent.mkdir()
+        marker.write_text(_version_hash())
+
+        with (
+            patch("rho_tts.isolation.venv_manager.venv"),
+            patch.object(mgr, "_install_package") as install,
+            patch.object(mgr, "_install_repo"),
+        ):
+            mgr.ensure_venv()
+            mgr.ensure_venv()
+
+        install.assert_called_once()
+        assert marker.read_text() != _version_hash()
+
     @patch("rho_tts.isolation.venv_manager.subprocess.run")
     @patch("rho_tts.isolation.venv_manager.venv")
     def test_ensure_venv_creates_and_installs(self, mock_venv_mod, mock_run, tmp_path):

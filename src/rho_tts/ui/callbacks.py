@@ -14,6 +14,7 @@ import time
 import uuid
 import wave
 from datetime import datetime
+from pathlib import Path
 from typing import Optional
 
 from ..cancellation import CancelledException
@@ -798,6 +799,10 @@ def status_for_model_voice(
     model_cfg = config.models.get(model_id)
     if model_cfg is None:
         return ""
+    if model_cfg.provider == "breeze" and model_cfg.params.get("adapter_path"):
+        if _adapter_profile_id(model_cfg) is None:
+            return "Restore the registered Breeze adapter files or select another model."
+        return "Restore the registered Breeze adapter's source voice or select another model."
     if model_cfg.provider == "qwen" and not _is_custom_voice_model(model_cfg):
         return (
             "This Qwen Base model requires voice cloning — add a custom voice "
@@ -809,6 +814,19 @@ def status_for_model_voice(
             "Voice cloning with reference audio is only supported on Base models."
         )
     return ""
+
+
+def _adapter_profile_id(model_cfg: ModelConfig) -> Optional[str]:
+    from ..finetuning.storage import read
+
+    try:
+        adapter = Path(model_cfg.params["adapter_path"])
+        profile_id = read(adapter / "model_manifest.json")["speaker_profile_id"]
+        if isinstance(profile_id, str) and (adapter / "adapter.safetensors").is_file():
+            return profile_id
+    except (OSError, ValueError, KeyError, TypeError):
+        logger.warning("Cannot read Breeze adapter registration for model %s", model_cfg.id)
+    return None
 
 
 def voice_choices_for_model(
@@ -829,14 +847,11 @@ def voice_choices_for_model(
     if model_cfg is None:
         return []
 
-    adapter = model_cfg.params.get("adapter_path")
-    if model_cfg.provider == "breeze" and adapter:
-        from pathlib import Path
-        from ..finetuning.storage import read
-
-        profile_id = read(Path(adapter) / "model_manifest.json")["speaker_profile_id"]
-        profile = config.voices.get(profile_id)
-        return [(_voice_display_label(profile), profile.id)] if profile else []
+    if model_cfg.provider == "breeze" and model_cfg.params.get("adapter_path"):
+        profile = config.voices.get(_adapter_profile_id(model_cfg))
+        if profile and profile.reference_audio and profile.reference_text:
+            return [(_voice_display_label(profile), profile.id)]
+        return []
 
     provider = model_cfg.provider
     is_custom = provider == "qwen" and _is_custom_voice_model(model_cfg)

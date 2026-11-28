@@ -101,6 +101,9 @@ class VenvManager:
         """Create the venv and install deps if needed. Returns the python path."""
         marker = self.venv_dir / MARKER_FILE
         current_hash = _version_hash()
+        if self.provider == "breeze":
+            # Refresh workers that predate processed-audio validation and adapter manifest identity.
+            current_hash += ":finetuning-ipc-v2"
 
         if marker.exists() and marker.read_text().strip() == current_hash:
             logger.debug("Venv for '%s' is up to date", self.provider)

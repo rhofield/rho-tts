@@ -1,6 +1,7 @@
 """Local Studio workflow for Breeze adaptation."""
 
 import csv
+import hashlib
 import json
 import shutil
 import subprocess
@@ -35,6 +36,7 @@ CHECKS = {
     "accent_passed": "Accent drift",
     "audio_passed": "Audio signal",
 }
+ACTIVE_STAGES = {"generating", "training", "trial_training", "evaluating"}
 
 
 def add_registered_model(config, job, path):
@@ -74,6 +76,18 @@ def batch_state(job):
             review = folder / "review.json"
             candidates.append((row, folder, read(path), read(review) if review.exists() else None))
     return read(job.root / "job_state.json"), rows, candidates
+
+
+def batch_stage(job, stage):
+    if stage in ACTIVE_STAGES:
+        try:
+            with lock(job.root, blocking=False):
+                # Re-read under the lock in case the operation just completed.
+                stage = read(job.root / "job_state.json")["stage"]
+                return "interrupted" if stage in ACTIVE_STAGES else stage
+        except BlockingIOError:
+            pass
+    return stage
 
 
 def review_totals(candidates, *, check_duplicates=False):
@@ -317,17 +331,21 @@ def build(state, tabs=None, generate_model=None, generate_voice=None, model_choi
 
     def show(key, sample):
         if not key or not sample:
-            return None, "", "", "", "", "", "", gr.Button(interactive=False), gr.Button(interactive=False)
+            return None, "", "", "", "", "", "", gr.Button(interactive=False), gr.Button(interactive=False), None
         job = open_job(key)
         for row, folder, info, review in batch_state(job)[2]:
             if row["sample_id"] == sample:
+                audio = (folder / "sample.wav").read_bytes()
+                checksum = hashlib.sha256(audio).hexdigest()
                 failures = [CHECKS.get(reason, reason) for reason in info["rejection_reasons"]]
                 status = "Failed: " + ", ".join(failures) if failures else "Passed automated checks"
                 if review:
                     status += " · " + ("Accepted" if review["accepted"] else "Rejected")
-                can_review = info["eligible"] and not (job.root / "dataset").exists()
+                can_review = (
+                    info["eligible"] and checksum == info["audio_sha256"] and not (job.root / "dataset").exists()
+                )
                 return (
-                    (folder / "sample.wav").read_bytes(),
+                    audio,
                     row["text"],
                     row["instruction"],
                     info["transcript"] or "",
@@ -336,19 +354,22 @@ def build(state, tabs=None, generate_model=None, generate_voice=None, model_choi
                     review.get("note", "") if review else "",
                     gr.Button(interactive=can_review),
                     gr.Button(interactive=can_review),
+                    (key, sample, checksum),
                 )
         return show(None, None)
 
-    def review(key, sample, accepted, note):
-        if not sample:
-            raise ValueError("Choose a clip to review.")
-        open_job(key).review(sample, accepted, note)
+    def review(key, sample, shown, accepted, note):
+        if not shown or (key, sample) != tuple(shown[:2]):
+            raise ValueError("Wait for the selected clip to load before reviewing it.")
+        open_job(key).review(sample, accepted, note, audio_sha256=shown[2])
 
     def generate(key):
         state.invalidate_tts()
         open_job(key).generate_dataset()
 
     def freeze_dataset(key, level_loudness, clean_noise=False):
+        if level_loudness or clean_noise:
+            state.invalidate_tts()
         open_job(key).freeze_dataset(level_loudness=level_loudness, clean_noise=clean_noise)
 
     def preview_leveling(key, sample, enabled, clean_noise=False):
@@ -470,19 +491,17 @@ def build(state, tabs=None, generate_model=None, generate_voice=None, model_choi
                         output=str(path),
                         validate=False,
                     )
-                identity(evidence, digest(model / "adapter.safetensors") if model else None)
+                identity(
+                    evidence,
+                    digest(model / "adapter.safetensors") if model else None,
+                    digest(model / "model_manifest.json") if model else None,
+                )
                 clips.append(path)
                 yield (*clips, *([None] * (3 - len(clips))))
 
     def build_pack(key):
         state.invalidate_tts()
-        job = open_job(key)
-        try:
-            job.evaluate()
-        except Exception as exc:
-            if read(job.root / "job_state.json")["stage"] == "evaluating":
-                job.state("evaluation_failed", error=str(exc))
-            raise
+        open_job(key).evaluate()
 
     def download_pack(key):
         if not key:
@@ -527,7 +546,7 @@ def build(state, tabs=None, generate_model=None, generate_voice=None, model_choi
             return "### Create a batch\nChoose a voice and the sentences you want to use.", "", "create", False
         job = open_job(key)
         info, rows, candidates = batch_state(job)
-        stage = info["stage"]
+        stage = batch_stage(job, info["stage"])
         label = f"### {voice_name(job)} · Batch {key[:8]}"
         data = (job.root / "dataset").exists()
         counts, splits, seconds = review_totals(candidates)
@@ -565,6 +584,8 @@ def build(state, tabs=None, generate_model=None, generate_voice=None, model_choi
             )
         if info.get("error"):
             details += f"\n\nLast error: {info['error']}"
+        if stage == "interrupted":
+            details += "\n\nThe previous run stopped. Resume the stage to continue."
         trained = (job.root / "runs/C/model/adapter.safetensors").exists()
         trial = (job.root / "trial/runs/C/model/adapter.safetensors").exists()
         scored = job.root / "evaluation/scored/summary.json"
@@ -576,7 +597,7 @@ def build(state, tabs=None, generate_model=None, generate_voice=None, model_choi
                 "registered",
                 False,
             )
-        if stage in ("generating", "training", "trial_training", "evaluating") and not (stage == "evaluating" and pack):
+        if stage in ACTIVE_STAGES and not (stage == "evaluating" and pack):
             if stage == "generating":
                 generation = f"Generating · {rendered} of {len(rows)} clips complete"
                 if rendered < len(rows):
@@ -704,6 +725,13 @@ def build(state, tabs=None, generate_model=None, generate_voice=None, model_choi
                         f" (required lower bound {threshold:.3f})"
                     )
             score_details = "\n".join(lines) or "Insufficient rating, sentence, delivery, or speaker-check coverage."
+            invalid = [
+                f"- Arm {arm}: {stats['invalid_audio']} unusable clips"
+                for arm, stats in score_summary["arms"].items()
+                if stats.get("invalid_audio")
+            ]
+            if invalid:
+                score_details = "\n".join(invalid)
         generation = card.split("**Next: ")[-1].rstrip("*") if step == "generate" else "Generate clips"
         return (
             card,
@@ -864,6 +892,7 @@ def build(state, tabs=None, generate_model=None, generate_voice=None, model_choi
             register_btn = gr.Button("Register and open in Generate", variant="primary", interactive=False)
         timer = gr.Timer(value=3)
         last_status = gr.State()
+        shown = gr.State()
 
         fields = [voice, consent, classifier, sim, accent, texts, minutes, preset, styles, temperature, *scales]
         panels = [
@@ -887,7 +916,7 @@ def build(state, tabs=None, generate_model=None, generate_voice=None, model_choi
             level_loudness,
             clean_noise,
         ]
-        audio_outputs = [audio, expected, instruction, transcript, qc, evidence, note, accept, reject]
+        audio_outputs = [audio, expected, instruction, transcript, qc, evidence, note, accept, reject, shown]
         status_inputs = [job_id, test_texts, approval]
 
         def protocol_hint(key, minimum):
@@ -932,7 +961,7 @@ def build(state, tabs=None, generate_model=None, generate_voice=None, model_choi
         reuse.click(guarded(reuse_settings), job_id, [*fields, setup])
         revise.click(guarded(reuse_settings), job_id, [*fields, setup])
         create_btn.click(guarded(create), fields, [job_id, setup])
-        after(render.click(guarded(generate), job_id), clips=True)
+        after(render.click(guarded(generate), job_id, concurrency_id="tts"), clips=True)
         cancel.click(lambda key: open_job(key).cancel(), job_id, queue=False)
         view.change(list_candidates, [job_id, view], sample, queue=False)
         sample.change(show, [job_id, sample], audio_outputs, queue=False)
@@ -943,9 +972,10 @@ def build(state, tabs=None, generate_model=None, generate_voice=None, model_choi
                 [leveled_preview, leveling_status],
                 queue=False,
             )
-        after(accept.click(guarded(lambda k, s, n: review(k, s, True, n)), [job_id, sample, note]), clips=True)
-        after(reject.click(guarded(lambda k, s, n: review(k, s, False, n)), [job_id, sample, note]), clips=True)
-        after(freeze.click(guarded(freeze_dataset), [job_id, level_loudness, clean_noise]))
+        review_inputs = [job_id, sample, shown, note]
+        after(accept.click(guarded(lambda k, s, a, n: review(k, s, a, True, n)), review_inputs), clips=True)
+        after(reject.click(guarded(lambda k, s, a, n: review(k, s, a, False, n)), review_inputs), clips=True)
+        after(freeze.click(guarded(freeze_dataset), [job_id, level_loudness, clean_noise], concurrency_id="tts"))
         path_fields = [trainer, python, model]
         validate.click(
             guarded(lambda *p: (training_paths(*p), "Trainer, Python dependencies, and base snapshot found.")[1]),
@@ -970,22 +1000,26 @@ def build(state, tabs=None, generate_model=None, generate_voice=None, model_choi
             protocol_status,
             queue=False,
         )
-        after(trial.click(guarded(lambda k, *p: fit(k, *p, True)), [job_id, *path_fields]))
-        after(train_btn.click(guarded(lambda k, *p: fit(k, *p, False)), [job_id, *path_fields]))
+        after(trial.click(guarded(lambda k, *p: fit(k, *p, True)), [job_id, *path_fields], concurrency_id="tts"))
+        after(train_btn.click(guarded(lambda k, *p: fit(k, *p, False)), [job_id, *path_fields], concurrency_id="tts"))
         preview_btn.click(
             preview,
             [job_id, preview_text, preview_direction, preview_cfg, preview_seed],
             [original, neutral, expressive],
+            concurrency_id="tts",
         )
-        after(build_btn.click(guarded(build_pack), job_id)).success(guarded(download_pack), job_id, download)
+        after(build_btn.click(guarded(build_pack), job_id, concurrency_id="tts")).success(
+            guarded(download_pack), job_id, download
+        )
         after(score_btn.click(guarded(score_pack), [job_id, ratings]))
         registration_outputs = [tabs, generate_model, generate_voice] if tabs is not None else None
-        after(register_btn.click(guarded(register), [job_id, approval], registration_outputs))
+        after(register_btn.click(guarded(register), [job_id, approval], registration_outputs, concurrency_id="tts"))
 
         def tick(key, minimum, approved, previous, selected_view):
-            stage = read(open_job(key).root / "job_state.json")["stage"] if key else None
+            job = open_job(key) if key else None
+            stage = batch_stage(job, read(job.root / "job_state.json")["stage"]) if job else None
             current = (key, stage)
-            active = stage in ("generating", "training", "trial_training", "evaluating")
+            active = stage in ACTIVE_STAGES
             if not active and current == previous:
                 return tuple(gr.skip() for _ in range(len(panels) + 4))
             candidate_update = gr.skip()

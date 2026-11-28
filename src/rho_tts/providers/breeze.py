@@ -175,6 +175,7 @@ class BreezeTTS(BaseTTS):
 
         self.adapter_path = adapter_path
         self.adapter_sha256 = None
+        self.adapter_manifest_sha256 = None
         self.reference_audio_path = reference_audio
         self.reference_text = reference_text
         self.voice_cloning = reference_audio is not None
@@ -246,7 +247,7 @@ class BreezeTTS(BaseTTS):
         if self.adapter_path:
             from ..finetuning.adapter import apply
 
-            self.adapter_sha256 = apply(
+            self.adapter_sha256, self.adapter_manifest_sha256 = apply(
                 self.model, self.adapter_path, MODEL_REVISION, self.reference_audio_path, self.reference_text
             )
         self.model.to(self.device).eval()
