@@ -16,8 +16,6 @@ def candidate(
 ):
     import soundfile as sf
 
-    from ..continuity import MIN_SPEAKER_SECONDS, _features, speech_seconds
-
     if instruction is None:
         from ..providers.breeze import NEUTRAL_INSTRUCTION
 
@@ -42,7 +40,7 @@ def candidate(
     if audio.ndim != 2 or audio.shape[0] != 1 or provider.sample_rate != 24000:
         raise ValueError("Expected mono 24 kHz Breeze output")
     sf.write(path, audio[0], provider.sample_rate, subtype="FLOAT")
-    samples, rate = sf.read(path, dtype="float32")
+    samples, rate = _read_wave(path)
     evidence = dict(
         text=text,
         selected_attempt_seed=seed,
@@ -52,19 +50,41 @@ def candidate(
         encoding="WAV/FLOAT",
         inference_seconds=time.monotonic() - started,
     )
-    if not samples.size or not np.isfinite(samples).all():
-        raise ValueError("Empty or non-finite waveform")
+    evidence.update(_audio_checks(provider, path, text, samples, rate, validate, scoring_reference))
+    return evidence
+
+
+def _read_wave(path):
+    import soundfile as sf
+
+    samples, rate = sf.read(path, dtype="float32")
+    if rate != 24000 or samples.ndim != 1 or not samples.size or not np.isfinite(samples).all():
+        raise ValueError("Expected finite 24 kHz mono speech")
+    return samples, rate
+
+
+def validate_audio(provider, path, text):
+    samples, rate = _read_wave(path)
+    return _audio_checks(provider, path, text, samples, rate, True)
+
+
+def _audio_checks(provider, path, text, samples, rate, validate, scoring_reference=None):
+    peak = np.max(np.abs(samples))
+    evidence = {"audio_passed": bool(1e-5 <= peak < 1.0)}
     if validate:
-        if np.max(np.abs(samples)) < 1e-5:
+        if peak < 1e-5:
             evidence.update(
                 accent_passed=False,
                 stt_passed=False,
                 transcript="",
                 similarity=0.0,
                 speaker_judged=False,
-                audio_passed=False,
             )
             return evidence
+        import soundfile as sf
+
+        from ..continuity import MIN_SPEAKER_SECONDS, _features, speech_seconds
+
         drift, accent = provider._validate_accent_drift(str(path))
         _, score, transcript = provider._validate_text_match(str(path), text)
         reference, reference_rate = sf.read(scoring_reference or provider._ref_audio_24k, dtype="float32")
@@ -80,6 +100,5 @@ def candidate(
             text_similarity=float(score),
             similarity=float(np.dot(original, voice)),
             speaker_judged=speech_seconds(samples, rate) >= MIN_SPEAKER_SECONDS,
-            audio_passed=bool(np.max(np.abs(samples)) < 1.0),
         )
     return evidence

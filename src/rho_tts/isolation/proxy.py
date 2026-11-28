@@ -85,11 +85,17 @@ class ProviderProxy:
         return self._sample_rate
 
     def breeze_candidate(self, **request):
+        return self._breeze_research_request("breeze_candidate", request)
+
+    def breeze_validate_audio(self, **request):
+        return self._breeze_research_request("breeze_validate_audio", request)
+
+    def _breeze_research_request(self, operation, request):
         if self._provider != "breeze":
             raise ValueError("A Breeze worker is required")
-        response = self._worker.send("breeze_candidate", request=request)
+        response = self._worker.send(operation, request=request)
         if response.get("type") != RESULT:
-            raise RuntimeError(response.get("message", "Breeze candidate generation failed"))
+            raise RuntimeError(response.get("message", f"Breeze worker failed during {operation}"))
         return response["evidence"]
 
     def generation_manifest(self, texts, **kwargs):

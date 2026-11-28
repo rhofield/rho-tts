@@ -13,14 +13,25 @@ import soundfile as sf
 from rho_tts.finetuning import BreezeFineTuneJob, DatasetPlan
 from rho_tts.finetuning.evaluation import evaluate, identity, protocol, register, score, wer
 from rho_tts.finetuning.planner import PILOT_TEXT, plan
-from rho_tts.finetuning.storage import BASE, digest, inside, read, rows, verify_bundle, write
-from rho_tts.finetuning.training import export_rows
+from rho_tts.finetuning.storage import BASE, digest, inside, lock, read, rows, verify_bundle, write
+from rho_tts.finetuning.training import export_rows, resume_checkpoint
 
 
 class FixtureWorker:
     def __init__(self, adapter=None):
         self.arm = read(adapter / "model_manifest.json")["arm"] if adapter else "A"
         self.sha = digest(adapter / "adapter.safetensors") if adapter else None
+        self.manifest_sha = digest(adapter / "model_manifest.json") if adapter else None
+
+    def breeze_validate_audio(self, path, text):
+        return dict(
+            speaker_judged=True,
+            similarity=0.92,
+            audio_passed=True,
+            stt_passed=True,
+            accent_passed=True,
+            transcript=text,
+        )
 
     def breeze_candidate(self, **request):
         text = request["text"]
@@ -34,14 +45,14 @@ class FixtureWorker:
             seconds=2,
             inference_seconds=0.1,
             audio_sha256=digest(path),
-            speaker_judged=True,
-            similarity=0.92,
-            audio_passed=True,
-            stt_passed=True,
-            accent_passed=True,
-            transcript=text,
+            **self.breeze_validate_audio(path, text),
             manifest=dict(
-                model=dict(repo="BreezeBlue/Breeze-TTS-2", revision=BASE, adapter_sha256=self.sha),
+                model=dict(
+                    repo="BreezeBlue/Breeze-TTS-2",
+                    revision=BASE,
+                    adapter_sha256=self.sha,
+                    adapter_manifest_sha256=self.manifest_sha,
+                ),
                 segmentation=[[text]],
                 reference={},
                 classifier={},
@@ -117,6 +128,19 @@ def test_studio_angry_batch_validates_blank_fields_and_creates_plan(tmp_path, mo
     generate = next(fn for fn in studio.fns.values() if (generate_button._id, "click") in fn.targets)
     generate.fn(batch.value)
     assert len(list((job.root / "candidates").glob("*/sample.wav"))) == len(PILOT_TEXT)
+    sample_dd = next(block for block in studio.blocks.values() if getattr(block, "label", None) == "Candidate")
+    show = next(fn for fn in studio.fns.values() if (sample_dd._id, "change") in fn.targets and len(fn.outputs) == 10)
+    accept_btn = next(
+        block for block in studio.blocks.values() if getattr(block, "value", None) == "Accept and next"
+    )
+    accept = next(fn for fn in studio.fns.values() if (accept_btn._id, "click") in fn.targets)
+    first, second = [row["sample_id"] for row in job.planned()[:2]]
+    shown = show.fn(batch.value, first)[-1]
+    with pytest.raises(gr.Error, match="Wait for the selected clip"):
+        accept.fn(batch.value, second, shown, "fixture")
+    accept.fn(batch.value, first, shown, "fixture")
+    assert read(job.root / "candidates" / first / "review.json")["accepted"]
+    assert not (job.root / "candidates" / second / "review.json").exists()
 
 
 def freeze(job):
@@ -156,7 +180,7 @@ def test_studio_levels_reviewed_audio_at_freeze(job, monkeypatch):
     monkeypatch.setattr(finetuning, "ROOT", job.root.parents[1])
     monkeypatch.setattr(finetuning, "training_defaults", lambda: ("", "", ""))
     with gr.Blocks(analytics_enabled=False) as studio:
-        finetuning.build(SimpleNamespace(config=SimpleNamespace(voices={})))
+        finetuning.build(SimpleNamespace(config=SimpleNamespace(voices={}), invalidate_tts=lambda: None))
     checkbox = next(
         block
         for block in studio.blocks.values()
@@ -169,6 +193,17 @@ def test_studio_levels_reviewed_audio_at_freeze(job, monkeypatch):
     freeze_button = next(block for block in studio.blocks.values() if getattr(block, "value", None) == "Freeze dataset")
     submit = next(fn for fn in studio.fns.values() if (freeze_button._id, "click") in fn.targets)
     assert checkbox in submit.inputs and checkbox.value is False
+
+    class FailedProcessedCheck(FixtureWorker):
+        def breeze_validate_audio(self, path, text):
+            return dict(super().breeze_validate_audio(path, text), stt_passed=False)
+
+    with monkeypatch.context() as processing:
+        processing.setattr(job.__class__, "worker", lambda self: nullcontext(FailedProcessedCheck()))
+        with pytest.raises(gr.Error, match="Processed audio.*stt_passed"):
+            submit.fn(job.root.name, True, True)
+    assert not (job.root / "dataset").exists()
+    monkeypatch.setattr(job.__class__, "worker", lambda self: nullcontext(FixtureWorker()))
     submit.fn(job.root.name, True, True)
 
     dataset = job.root / "dataset"
@@ -182,7 +217,11 @@ def test_studio_levels_reviewed_audio_at_freeze(job, monkeypatch):
     assert max(abs(value) for value in leveling["gain_db"]) <= 6
     assert digest(source) == digest(dataset / item["raw_audio_path"]) == original_hash
     assert digest(dataset / item["audio_path"]) == item["audio_sha256"] != original_hash
+    accepted = read(dataset / item["acceptance_evidence_path"])
+    assert accepted["processed_audio"]["audio_sha256"] == item["audio_sha256"]
     assert sf.info(dataset / item["audio_path"]).frames == sf.info(source).frames
+    with pytest.raises(ValueError, match="overlaps training or conditioning"):
+        protocol(job, "resemblance", 0.1, 0.04, 0.2, 0.2, 0.7, 2, 2, [1], holdout=source)
 
 
 def test_frozen_bundle_relocates_and_controls_match(job, tmp_path):
@@ -207,9 +246,10 @@ def test_frozen_bundle_relocates_and_controls_match(job, tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("benefit", "listener_count", "expected"), [(0, 2, "fail"), (1, 2, "pass"), (1, 1, "inconclusive")]
+    ("benefit", "listener_count", "bad_audio", "expected"),
+    [(0, 2, False, "fail"), (1, 2, False, "pass"), (1, 1, False, "inconclusive"), (1, 2, True, "fail")],
 )
-def test_locked_promotion_and_fallback(job, benefit, listener_count, expected):
+def test_locked_promotion_and_fallback(job, monkeypatch, benefit, listener_count, bad_audio, expected):
     dataset = freeze(job)
     protocol(job, "adherence", 0.1, 0.04, 0.2, 0.2, 0.7, 2, 2, [1])
     write(job.root / "runs/inputs.json", dict(protocol=digest(job.root / "protocol/protocol.json")))
@@ -226,6 +266,13 @@ def test_locked_promotion_and_fallback(job, benefit, listener_count, expected):
                 dataset_sha256=digest(dataset / "dataset_manifest.json"),
             ),
         )
+    if bad_audio:
+        class ClippedAdapter(FixtureWorker):
+            def breeze_validate_audio(self, path, text):
+                evidence = super().breeze_validate_audio(path, text)
+                return dict(evidence, audio_passed=self.arm != "C")
+
+        monkeypatch.setattr(job, "worker", lambda adapter=None: nullcontext(ClippedAdapter(adapter)))
     pack = evaluate(job)
     assert sorted(read(job.root / "evaluation/lock.json")["arms"]) == ["A", "B", "C"]
     files = []
@@ -243,13 +290,19 @@ def test_locked_promotion_and_fallback(job, benefit, listener_count, expected):
                     )
                 )
         files.append(path)
-    assert score(job, files)["decision"] == expected
+    result = score(job, files)
+    assert result["decision"] == expected
+    assert bool(result["arms"]["C"]["invalid_audio"]) == bad_audio
     if expected == "pass":
         with pytest.raises(ValueError, match="approval"):
             job.register_if_approved(False)
         target = job.register_if_approved(True)
         assert digest(target / "adapter.safetensors") == digest(job.root / "runs/C/model/adapter.safetensors")
         assert job.register_if_approved(True) == target
+        manifest_path = target / "model_manifest.json"
+        write(manifest_path, dict(read(manifest_path), alpha=999))
+        with pytest.raises(ValueError, match="Existing registry entry differs"):
+            job.register_if_approved(True)
     else:
         with pytest.raises(ValueError, match="passing"):
             register(job, True)
@@ -295,7 +348,7 @@ def test_saved_adapter_applies_expected_weight_delta(tmp_path):
     )
     with pytest.raises(ValueError, match="revision"):
         apply(model, tmp_path, "another-revision", ref, "Exact words")
-    assert apply(model, tmp_path, BASE, ref, "Exact words") == sha
+    assert apply(model, tmp_path, BASE, ref, "Exact words") == (sha, digest(tmp_path / "model_manifest.json"))
     torch.testing.assert_close(model[0].weight, original + 2)
 
 
@@ -315,6 +368,28 @@ def test_cancel_and_resume_generation(job, monkeypatch):
     job.generate_dataset()
     assert read(job.root / "job_state.json")["stage"] == "review_pending"
     assert (first / "sample.wav").stat().st_mtime_ns == mtime
+
+
+def test_studio_running_stage_requires_live_lock(job):
+    from rho_tts.ui.finetuning import batch_stage
+
+    job.state("generating")
+    with lock(job.root):
+        assert batch_stage(job, "generating") == "generating"
+    assert batch_stage(job, "generating") == "interrupted"
+
+
+def test_resume_archives_interrupted_checkpoint(tmp_path):
+    assert resume_checkpoint(tmp_path) is None
+    complete = tmp_path / "checkpoint-step-000010"
+    partial = tmp_path / "checkpoint-step-000020.partial"
+    write(complete / "checkpoint-receipt.json", {"step": 10})
+    write(partial / "trainer-state.json", {"step": 20})
+    assert resume_checkpoint(tmp_path) == complete
+    assert not partial.exists()
+    archive, = tmp_path.glob("interrupted-checkpoints-*")
+    assert read(archive / partial.name / "trainer-state.json") == {"step": 20}
+    assert resume_checkpoint(tmp_path) == complete
 
 
 @pytest.mark.parametrize("coverage", ["matched", "balanced"])

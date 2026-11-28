@@ -53,7 +53,7 @@ class AppState:
         self._config_path = config_path
         self.multi_user = multi_user
         self._active_tts: Optional[BaseTTS] = None
-        self._cache_key: Optional[tuple] = None  # (voice_id, model_id)
+        self._cache_key: Optional[tuple] = None  # (voice_id, model_id, delivery)
         self._lock = threading.Lock()
         self.cancellation_token: Optional[CancellationToken] = None
         self._history: Optional[list] = None  # lazy-loaded

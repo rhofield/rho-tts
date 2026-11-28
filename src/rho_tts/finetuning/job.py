@@ -3,14 +3,26 @@
 import math
 import shutil
 from collections import Counter
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from .audio_processing import process_audio
 from .planner import PILOT_TEXT, plan, transcript_matches
 from .quality import repeated_take, waveform_signature
-from .storage import BASE, ROOT, digest, inside, lock, read, transaction, verify_bundle, write, write_rows
+from .storage import (
+    BASE,
+    REQUIRED_CHECKS,
+    ROOT,
+    digest,
+    inside,
+    lock,
+    read,
+    transaction,
+    verify_bundle,
+    write,
+    write_rows,
+)
 
 
 @dataclass(frozen=True)
@@ -53,7 +65,7 @@ class BreezeFineTuneJob:
             source_audio = Path(profile.reference_audio)
             reference = source / ("reference" + source_audio.suffix.lower())
             shutil.copyfile(source_audio, reference)
-            (source / "transcript.txt").write_text(profile.reference_text)
+            (source / "transcript.txt").write_bytes(profile.reference_text.encode("utf-8"))
             classifier = Path(spec.classifier).resolve(strict=True)
             records = list(
                 plan(texts, profile.reference_text, spec.seed, spec.cfg_scale, spec.expression_preset, spec.style_cfg)
@@ -66,7 +78,7 @@ class BreezeFineTuneJob:
                     schema_version=1,
                     classifier=str(classifier),
                     classifier_sha256=digest(classifier),
-                    reference=str(reference.relative_to(tmp)),
+                    reference=reference.relative_to(tmp).as_posix(),
                     reference_sha256=digest(reference),
                     transcript_sha256=digest(source / "transcript.txt"),
                     plan_sha256=digest(tmp / "plan.json"),
@@ -91,7 +103,7 @@ class BreezeFineTuneJob:
         return ProviderProxy(
             "breeze",
             reference_audio=str(ref),
-            reference_text=transcript.read_text(),
+            reference_text=transcript.read_bytes().decode("utf-8"),
             strict_validation=True,
             drift_model_path=c["classifier"],
             accent_drift_threshold=c["accent_threshold"],
@@ -142,8 +154,7 @@ class BreezeFineTuneJob:
                                     and evidence["similarity"] >= self.config["min_similarity"]
                                 )
                                 evidence["stt_passed"] &= transcript_matches(row["text"], evidence["transcript"])
-                                required = ("speaker_passed", "stt_passed", "accent_passed", "audio_passed")
-                                evidence["rejection_reasons"] = [name for name in required if not evidence[name]]
+                                evidence["rejection_reasons"] = [name for name in REQUIRED_CHECKS if not evidence[name]]
                                 evidence["eligible"] = not evidence["rejection_reasons"]
                                 evidence["attempt"] = attempt
                                 write(tmp / f"attempt-{attempt}.json", evidence)
@@ -156,7 +167,7 @@ class BreezeFineTuneJob:
                 self.state("failed", error=str(exc))
                 raise
 
-    def review(self, sample_id, accepted, note):
+    def review(self, sample_id, accepted, note, *, audio_sha256=None):
         with lock(self.root):
             if (self.root / "dataset").exists():
                 raise ValueError("Dataset already frozen")
@@ -166,6 +177,8 @@ class BreezeFineTuneJob:
                 raise ValueError("Unknown sample")
             folder = self.root / "candidates" / sample_id
             evidence = read(folder / "acceptance.json")
+            if audio_sha256 is not None and audio_sha256 != evidence["audio_sha256"]:
+                raise ValueError("Reload the candidate before reviewing changed audio")
             if accepted and not evidence["eligible"]:
                 raise ValueError("Required QC failed")
             if digest(folder / "sample.wav") != evidence["audio_sha256"]:
@@ -181,16 +194,19 @@ class BreezeFineTuneJob:
             )
 
     def freeze_dataset(self, *, level_loudness=False, clean_noise=False):
+        from .audio_processing import process_audio
+
         with lock(self.root):
             dest = self.root / "dataset"
             if dest.exists():
                 verify_bundle(dest)
                 return dest
-            with transaction(dest) as tmp:
+            with transaction(dest) as tmp, ExitStack() as workers:
                 shutil.copytree(self.root / "source", tmp / "source")
                 c = self.config
+                reference = Path(c["reference"]).as_posix()
                 if (
-                    digest(tmp / c["reference"]) != c["reference_sha256"]
+                    digest(tmp / reference) != c["reference_sha256"]
                     or digest(tmp / "source/transcript.txt") != c["transcript_sha256"]
                 ):
                     raise ValueError("Reference changed")
@@ -200,6 +216,7 @@ class BreezeFineTuneJob:
                 signatures = []
                 rejected = []
                 processing_counts = {}
+                validator = None
                 (tmp / "samples").mkdir()
                 for row in self.planned():
                     key = row["sample_id"]
@@ -242,9 +259,22 @@ class BreezeFineTuneJob:
                         (tmp / raw_audio).parent.mkdir(exist_ok=True)
                         shutil.copyfile(source_audio, tmp / raw_audio)
                         (tmp / path).write_bytes(replacement)
+                        if validator is None:
+                            validator = workers.enter_context(self.worker())
+                        processed = validator.breeze_validate_audio(path=str(tmp / path), text=row["text"])
+                        processed["speaker_passed"] = bool(
+                            processed["speaker_judged"] and processed["similarity"] >= c["min_similarity"]
+                        )
+                        failed = [name for name in REQUIRED_CHECKS if processed[name] is not True]
+                        if failed:
+                            raise ValueError(
+                                f"Processed audio for {key} failed {', '.join(failed)}. "
+                                "Adjust the processing options and freeze again."
+                            )
                         audio_record.update(
                             audio_sha256=digest(tmp / path), raw_audio_path=raw_audio, raw_audio_sha256=checksum
                         )
+                        evidence["processed_audio"] = dict(processed, audio_sha256=audio_record["audio_sha256"])
                     manifest = evidence.pop("manifest")
                     if manifest["model"]["revision"] != BASE or manifest["segmentation"] != [[row["text"]]]:
                         raise ValueError("Unexpected teacher or transcript")
@@ -254,7 +284,7 @@ class BreezeFineTuneJob:
                         manifest[section].pop("drift_model_path", None)
                         manifest[section][
                             "reference_audio" if section == "initialization" else "reference_audio_path"
-                        ] = c["reference"]
+                        ] = reference
                     generation = f"evidence/{key}.manifest.json"
                     acceptance = f"evidence/{key}.acceptance.json"
                     write(tmp / generation, manifest)
@@ -271,17 +301,14 @@ class BreezeFineTuneJob:
                             selected_attempt_seed=evidence["selected_attempt_seed"],
                             audio_path=path,
                             **audio_record,
-                            reference_audio_path=c["reference"],
+                            reference_audio_path=reference,
                             reference_audio_sha256=c["reference_sha256"],
                             reference_text_path="source/transcript.txt",
                             reference_text_sha256=c["transcript_sha256"],
                             generation_manifest_path=generation,
                             acceptance_evidence_path=acceptance,
                             qc={
-                                **{
-                                    k: evidence[k]
-                                    for k in ("speaker_passed", "stt_passed", "accent_passed", "audio_passed")
-                                },
+                                **{k: evidence[k] for k in REQUIRED_CHECKS},
                                 "style_review": "accepted",
                                 "accepted": True,
                             },
@@ -302,7 +329,7 @@ class BreezeFineTuneJob:
                         voice_id=c["voice_id"],
                         seconds_by_style=seconds,
                         config_sha256=digest(self.root / "config.json"),
-                        files={str(f.relative_to(tmp)): digest(f) for f in tmp.rglob("*") if f.is_file()},
+                        files={f.relative_to(tmp).as_posix(): digest(f) for f in tmp.rglob("*") if f.is_file()},
                         **processing_counts,
                     ),
                 )

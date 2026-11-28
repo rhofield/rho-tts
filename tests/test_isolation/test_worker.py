@@ -123,6 +123,19 @@ class TestWorkerProtocol:
         assert responses[1]["success"] is True
         assert responses[1]["output_path"] == "/tmp/test.wav"
 
+    def test_validate_processed_breeze_audio(self):
+        request = dict(path="/tmp/processed.wav", text="Exact words.")
+        messages = [
+            encode_message(INIT, provider="breeze", kwargs={}),
+            encode_message("breeze_validate_audio", request=request),
+            encode_message(SHUTDOWN),
+        ]
+        with patch("rho_tts.finetuning.worker.validate_audio", return_value={"stt_passed": False}) as validate:
+            responses = self._run_worker(messages)
+
+        assert responses[1] == {"type": RESULT, "evidence": {"stt_passed": False}}
+        assert validate.call_args.kwargs == request
+
     def test_bad_first_message(self):
         messages = [
             encode_message(SHUTDOWN),  # Not INIT

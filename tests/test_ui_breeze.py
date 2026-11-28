@@ -89,6 +89,38 @@ class TestBreezeParamLoading:
         """The UI unpacks a fixed-width tuple; early returns must match."""
         assert len(load_model_voice_params(None, None, None, config=AppConfig())) == 11
 
+    def test_initial_delivery_matches_selected_voice(self):
+        pytest.importorskip("gradio")
+        from rho_tts.ui.app import _build_app
+        from rho_tts.ui.state import AppState
+
+        cfg = self._cfg()
+        voice = next(voice for voice in BUILTIN_VOICES if voice.provider == "breeze")
+        cfg.model_voice_params[get_phonetic_key(voice.id, "m-breeze")] = {
+            "instruction": "Speak softly.",
+            "cfg_scale": 2.5,
+        }
+        app = _build_app(AppState(config=cfg), local_training=False)
+        components = {getattr(block, "label", None): block for block in app.blocks.values()}
+        assert components["Delivery instruction"].value == "Speak softly."
+        assert components["Guidance strength (CFG)"].value == 2.5
+
+
+class TestRegisteredBreeze:
+    def test_unavailable_registration_keeps_studio_usable(self, tmp_path):
+        from rho_tts.ui.callbacks import status_for_model_voice, voice_choices_for_model
+
+        model = _model(params={"adapter_path": str(tmp_path)})
+        voice = _voice(reference_audio="ref.wav", reference_text="Fixture transcript.")
+        cfg = AppConfig(models={model.id: model}, voices={voice.id: voice})
+        for manifest in (None, "{", '{"speaker_profile_id": "voice-1"}'):
+            if manifest is not None:
+                (tmp_path / "model_manifest.json").write_text(manifest)
+            assert voice_choices_for_model(cfg, model.id) == []
+            assert "Restore the registered Breeze adapter files" in status_for_model_voice(cfg, model.id, [])
+        (tmp_path / "adapter.safetensors").write_bytes(b"fixture")
+        assert voice_choices_for_model(cfg, model.id) == [(voice.name, voice.id)]
+
 
 class TestBreezeKwargsRouting:
     def test_generate_uses_current_delivery_without_overwriting_saved_params(self, mock_factory):
