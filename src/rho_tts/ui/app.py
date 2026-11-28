@@ -14,10 +14,12 @@ import copy
 import logging
 import os
 import uuid
+from contextlib import ExitStack
 from typing import Optional
 
 import gradio as gr
 
+from ..finetuning.planner import STYLES
 from . import callbacks
 from .config import (
     PROVIDER_MODELS,
@@ -32,10 +34,10 @@ from .state import AppState
 logger = logging.getLogger(__name__)
 
 
-def _build_app(state: AppState, multi_user: bool = False) -> gr.Blocks:
+def _build_app(state: AppState, multi_user: bool = False, local_training: bool = True) -> gr.Blocks:
     """Construct the Gradio Blocks UI and wire all events."""
 
-    with gr.Blocks(title="rho-tts Studio") as app:
+    with gr.Blocks(title="rho-tts Studio") as app, ExitStack() as layout:
 
         # Per-session state for multi-user isolation
         if multi_user:
@@ -48,6 +50,8 @@ def _build_app(state: AppState, multi_user: bool = False) -> gr.Blocks:
             )
         else:
             session_state = gr.State(value=None)
+
+        studio_tabs = layout.enter_context(gr.Tabs(selected="generate"))
 
         # ── shared helpers ──────────────────────────────────────────
 
@@ -73,7 +77,7 @@ def _build_app(state: AppState, multi_user: bool = False) -> gr.Blocks:
 
         # ── Tab 1: Generate ─────────────────────────────────────────
 
-        with gr.Tab("Generate") as generate_tab:
+        with gr.Tab("Generate", id="generate") as generate_tab:
             with gr.Row():
                 gr.Markdown("## rho-tts Studio")
                 device_dd = gr.Dropdown(
@@ -110,6 +114,34 @@ def _build_app(state: AppState, multi_user: bool = False) -> gr.Blocks:
                         placeholder="Enter text to synthesize...",
                         lines=5,
                     )
+                    directions = {name.capitalize(): prompt for name, prompt in STYLES.items()}
+
+                    def preset_name(prompt):
+                        return next((name for name, text in directions.items() if text == prompt), "Custom")
+
+                    initial = callbacks.load_model_voice_params(state, None, _initial_model_id)
+                    with gr.Row():
+                        direction = gr.Dropdown(
+                            label="Delivery", choices=[*directions, "Custom"], value=preset_name(initial[6]),
+                            visible=initial[10], interactive=True,
+                        )
+                        params_cfg_scale = gr.Slider(
+                            label="Guidance strength (CFG)", minimum=1, maximum=8, step=0.5,
+                            info="Higher values emphasize the delivery instruction.",
+                            value=initial[7], visible=initial[10], interactive=True,
+                        )
+                    params_instruction = gr.Textbox(
+                        label="Delivery instruction", value=initial[6], visible=initial[10],
+                        interactive=True, lines=2,
+                    )
+
+                    def choose_delivery(name):
+                        if name == "Custom":
+                            return gr.skip(), gr.skip()
+                        return directions[name], 1.0 if name == "Neutral" else 4.0
+
+                    direction.input(choose_delivery, direction, [params_instruction, params_cfg_scale])
+                    params_instruction.input(preset_name, params_instruction, direction)
                     with gr.Row():
                         gen_btn = gr.Button("Generate", variant="primary")
                         cancel_btn = gr.Button("Cancel", variant="stop")
@@ -159,17 +191,6 @@ def _build_app(state: AppState, multi_user: bool = False) -> gr.Blocks:
                         label="cfg_weight", minimum=0.1, maximum=1.0, step=0.05, value=0.6, visible=False,
                     )
                 with gr.Row():
-                    params_instruction = gr.Textbox(
-                        label="instruction",
-                        info="Breeze: describe the voice or delivery, e.g. 'Sound tired and resigned.'",
-                        value="Speak clearly and naturally.", lines=2, visible=False,
-                    )
-                    params_cfg_scale = gr.Slider(
-                        label="cfg_scale",
-                        info="Instruction strength. 1.0 = off; ~4.0 to actually steer delivery.",
-                        minimum=1.0, maximum=8.0, step=0.5, value=1.0, visible=False,
-                    )
-                with gr.Row():
                     params_speed = gr.Slider(
                         label="Speed", minimum=0.5, maximum=2.0, step=0.05, value=1.0,
                     )
@@ -202,7 +223,7 @@ def _build_app(state: AppState, multi_user: bool = False) -> gr.Blocks:
                     gr.update(value=cfg_w, visible=is_cb),
                     gr.update(value=instr, visible=is_bz),
                     gr.update(value=cfg_sc, visible=is_bz),
-                    plabel,
+                    gr.update(value=preset_name(instr), visible=is_bz), plabel,
                 )
 
             def _on_model_change(voice_id, model_id, session):
@@ -227,7 +248,7 @@ def _build_app(state: AppState, multi_user: bool = False) -> gr.Blocks:
                     gr.update(value=cfg_w, visible=is_cb),
                     gr.update(value=instr, visible=is_bz),
                     gr.update(value=cfg_sc, visible=is_bz),
-                    plabel,
+                    gr.update(value=preset_name(instr), visible=is_bz), plabel,
                 )
 
             voice_dd.change(
@@ -237,7 +258,7 @@ def _build_app(state: AppState, multi_user: bool = False) -> gr.Blocks:
                     mapping_df, mapping_label,
                     params_seed, params_max_iter, params_accent, params_text_sim,
                     params_temperature, params_cfg_weight,
-                    params_instruction, params_cfg_scale, params_label,
+                    params_instruction, params_cfg_scale, direction, params_label,
                 ],
             )
             model_dd.change(
@@ -247,7 +268,7 @@ def _build_app(state: AppState, multi_user: bool = False) -> gr.Blocks:
                     voice_dd, mapping_df, mapping_label, status_box,
                     params_seed, params_max_iter, params_accent, params_text_sim,
                     params_temperature, params_cfg_weight,
-                    params_instruction, params_cfg_scale, params_label,
+                    params_instruction, params_cfg_scale, direction, params_label,
                 ],
             )
 
@@ -270,16 +291,17 @@ def _build_app(state: AppState, multi_user: bool = False) -> gr.Blocks:
                 outputs=[params_status],
             )
 
-            def _generate(model_id, voice_id, text, speed, pitch, fmt, session):
+            def _generate(model_id, voice_id, text, speed, pitch, fmt, session, instruction, cfg_scale):
                 yield from callbacks.generate_audio(
                     state, model_id, voice_id, text,
                     speed=speed, pitch_semitones=pitch, format=fmt,
-                    session=session,
+                    session=session, instruction=instruction, cfg_scale=cfg_scale,
                 )
 
             gen_btn.click(
                 fn=_generate,
-                inputs=[model_dd, voice_dd, text_input, params_speed, params_pitch, format_dd, session_state],
+                inputs=[model_dd, voice_dd, text_input, params_speed, params_pitch, format_dd, session_state,
+                        params_instruction, params_cfg_scale],
                 outputs=[audio_out, status_box],
                 concurrency_limit=1,
             )
@@ -303,7 +325,7 @@ def _build_app(state: AppState, multi_user: bool = False) -> gr.Blocks:
 
         # ── Tab 2: Voices ───────────────────────────────────────────
 
-        with gr.Tab("Voices") as voices_tab:
+        with gr.Tab("Voices", id="voices") as voices_tab:
             gr.Markdown("### Manage Voice Profiles")
             v_name = gr.Textbox(label="Display Name", placeholder="Ryan - Narrator")
             v_audio = gr.Audio(label="Reference Audio", type="filepath")
@@ -436,7 +458,7 @@ def _build_app(state: AppState, multi_user: bool = False) -> gr.Blocks:
 
         # ── Tab 3: Models ───────────────────────────────────────────
 
-        with gr.Tab("Models") as models_tab:
+        with gr.Tab("Models", id="models") as models_tab:
             gr.Markdown("### Add Model")
             _provider_list = list(PROVIDER_MODELS.keys())
             _initial_provider = _provider_list[0] if _provider_list else None
@@ -693,7 +715,19 @@ def _build_app(state: AppState, multi_user: bool = False) -> gr.Blocks:
 
         # ── Tab 4: Training ─────────────────────────────────────────
 
-        with gr.Tab("Training") as training_tab:
+        if local_training and not multi_user:
+            from .finetuning import build as build_finetuning_tab
+
+            from .pilot_review import build as build_pilot_review
+
+            _, batch_dropdown, batch_choices = build_finetuning_tab(
+                state, studio_tabs, model_dd, voice_dd, _model_choices, _voice_choices,
+            )
+            build_pilot_review(
+                config=state.config, tabs=studio_tabs, batch_dropdown=batch_dropdown, batch_choices=batch_choices,
+            )
+
+        with gr.Tab("Training", id="classifier-training") as training_tab:
             gr.Markdown("## Accent Drift Classifier Training")
             if multi_user:
                 gr.Markdown(
@@ -747,7 +781,7 @@ def _build_app(state: AppState, multi_user: bool = False) -> gr.Blocks:
 
         # ── Tab 5: Library ──────────────────────────────────────────
 
-        with gr.Tab("Library") as library_tab:
+        with gr.Tab("Library", id="library") as library_tab:
             gr.Markdown("### Audio Library")
             with gr.Row():
                 lib_model_dd = gr.Dropdown(
@@ -891,23 +925,26 @@ def _build_app(state: AppState, multi_user: bool = False) -> gr.Blocks:
 
         # ── Tab select: hydrate components from current config ────
 
-        def _on_generate_tab(session):
+        def _on_generate_tab(session, current_model, current_voice):
             cfg = _cfg(session)
             models = callbacks.model_choices(cfg)
-            initial_model_id = models[0][1] if models else None
+            model_ids = {key for _, key in models}
+            initial_model_id = current_model if current_model in model_ids else models[0][1] if models else None
             voices = callbacks.voice_choices_for_model(cfg, initial_model_id)
+            voice_ids = {key for _, key in voices}
+            initial_voice = current_voice if current_voice in voice_ids else voices[0][1] if voices else None
             status = callbacks.status_for_model_voice(
                 cfg, initial_model_id, voices,
             )
             return (
                 gr.Dropdown(choices=models, value=initial_model_id),
-                gr.Dropdown(choices=voices, value=voices[0][1] if voices else None),
+                gr.Dropdown(choices=voices, value=initial_voice),
                 status,
             )
 
         generate_tab.select(
             fn=_on_generate_tab,
-            inputs=[session_state],
+            inputs=[session_state, model_dd, voice_dd],
             outputs=[model_dd, voice_dd, status_box],
         )
 
@@ -995,6 +1032,7 @@ def launch_ui(
         config.device = "cuda" if torch.cuda.is_available() else "cpu"
         logger.info("Multi-user mode enabled (SPACE_ID detected), device: %s", config.device)
 
-    app = _build_app(state, multi_user=multi_user)
     server_name = os.environ.get("GRADIO_SERVER_NAME", args.host)
+    local_training = not args.share and server_name in {"127.0.0.1", "localhost", "::1"}
+    app = _build_app(state, multi_user=multi_user, local_training=local_training)
     app.launch(server_name=server_name, server_port=args.port, share=args.share, theme=gr.themes.Soft())

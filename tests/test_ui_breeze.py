@@ -91,6 +91,23 @@ class TestBreezeParamLoading:
 
 
 class TestBreezeKwargsRouting:
+    def test_generate_uses_current_delivery_without_overwriting_saved_params(self, mock_factory):
+        from rho_tts.ui.callbacks import generate_audio
+        from rho_tts.ui.state import AppState
+
+        model, voice = _model(), _voice()
+        config = AppConfig(models={model.id: model}, voices={voice.id: voice}, device="cpu")
+        saved = {"instruction": "Speak softly.", "cfg_scale": 2.0}
+        config.model_voice_params[get_phonetic_key(voice.id, model.id)] = saved.copy()
+        state = AppState(config=config)
+        for prompt, scale in [("Sound angry.", 4.0), ("Sound calm.", 2.5)]:
+            result = generate_audio(state, model.id, voice.id, "Hello.", instruction=prompt, cfg_scale=scale)
+            assert next(result)[1] == "Starting generation..."
+            result.close()
+            kwargs = mock_factory.get_tts_instance.call_args.kwargs
+            assert (kwargs["instruction"], kwargs["cfg_scale"]) == (prompt, scale)
+        assert config.model_voice_params[get_phonetic_key(voice.id, model.id)] == saved
+
     def test_reference_text_is_forwarded(self, mock_factory):
         """Breeze aligns reference audio against its exact transcript."""
         from rho_tts.ui.state import AppState

@@ -479,3 +479,7 @@ Torch/CUDA, attention and sampling implementations, model revisions, and compile
 execution can change outputs. The new seed scheme intentionally changes output
 relative to the former incrementing shared seed. Streaming retains its existing
 API; these job/replay guarantees apply to `generate` and `async_generate`.
+
+## Breeze voice fine-tuning
+
+The local Studio and the rho-tts finetune command support consented research jobs from candidate review through matched LoRA training, blind evaluation, and adapter registration. GPU feasibility and voice quality still require empirical validation. [Run a training job](docs/finetuning/training-reproduction.md) · [Evaluation protocol](docs/finetuning/evaluation-protocol.md)
