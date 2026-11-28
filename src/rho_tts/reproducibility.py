@@ -67,7 +67,11 @@ def generation_manifest(provider, texts, *, job_id=None, job_seed=None, continui
                           decoding=generation.to_dict() if generation is not None else None,
                           depth_decoding=(model.depth_decoder.generation_config.to_dict()
                               if model is not None and hasattr(model, 'depth_decoder') else None))
+    if hasattr(provider, "adapter_sha256"):
+        model_identity["adapter_sha256"] = provider.adapter_sha256
     constructor: dict[str, Any] = {}
+    if getattr(provider, "adapter_path", None):
+        constructor["adapter_path"] = str(provider.adapter_path)
     for name in inspect.signature(type(provider).__init__).parameters:
         if name == 'max_chars_per_segment' and not getattr(provider, '_max_chars_explicit', False):
             constructor[name] = None

@@ -64,6 +64,8 @@ def generate_audio(
     pitch_semitones: float = 0.0,
     format: str = "wav",
     session: Optional[SessionContext] = None,
+    instruction: Optional[str] = None,
+    cfg_scale: Optional[float] = None,
 ):
     """
     Generator that runs TTS generation, yielding progress updates.
@@ -114,7 +116,16 @@ def generate_audio(
         return
 
     try:
-        tts = state.get_or_create_tts(model_cfg, voice_cfg, config=cfg)
+        delivery = {}
+        if model_cfg.provider == "breeze":
+            if instruction is not None:
+                if not instruction.strip():
+                    yield None, "Enter a delivery instruction or select a preset."
+                    return
+                delivery["instruction"] = instruction.strip()
+            if cfg_scale is not None:
+                delivery["cfg_scale"] = float(cfg_scale)
+        tts = state.get_or_create_tts(model_cfg, voice_cfg, config=cfg, delivery=delivery)
     except Exception as e:
         yield None, f"Failed to initialize TTS: {e}"
         return
@@ -261,21 +272,6 @@ def load_model_voice_params(
     """
     cfg = config or state.config
 
-    if not voice_id or not model_id:
-        return (
-            PARAM_DEFAULTS["seed"],
-            PARAM_DEFAULTS["max_iterations"],
-            PARAM_DEFAULTS["accent_drift_threshold"],
-            PARAM_DEFAULTS["text_similarity_threshold"],
-            PARAM_DEFAULTS["temperature"],
-            PARAM_DEFAULTS["cfg_weight"],
-            PARAM_DEFAULTS["instruction"],
-            PARAM_DEFAULTS["cfg_scale"],
-            "Select a voice and model to load parameters.",
-            False,
-            False,
-        )
-
     model_cfg = cfg.models.get(model_id)
     if model_cfg is None:
         return (
@@ -306,7 +302,7 @@ def load_model_voice_params(
             return model_cfg.params[param]
         return PARAM_DEFAULTS[param]
 
-    voice_name = voice_id
+    voice_name = voice_id or "default voice"
     model_name = model_id
     builtin = get_builtin_voice(voice_id)
     if builtin:
@@ -832,6 +828,15 @@ def voice_choices_for_model(
     model_cfg = config.models.get(model_id)
     if model_cfg is None:
         return []
+
+    adapter = model_cfg.params.get("adapter_path")
+    if model_cfg.provider == "breeze" and adapter:
+        from pathlib import Path
+        from ..finetuning.storage import read
+
+        profile_id = read(Path(adapter) / "model_manifest.json")["speaker_profile_id"]
+        profile = config.voices.get(profile_id)
+        return [(_voice_display_label(profile), profile.id)] if profile else []
 
     provider = model_cfg.provider
     is_custom = provider == "qwen" and _is_custom_voice_model(model_cfg)

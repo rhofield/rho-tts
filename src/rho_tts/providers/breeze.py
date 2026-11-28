@@ -138,6 +138,7 @@ class BreezeTTS(BaseTTS):
         temperature: Optional[float] = None,
         segment_level_db: Optional[float] = -23.0,
         min_segment_chars: int = 0,
+        adapter_path: Optional[str] = None,
     ):
         super().__init__(device, seed, deterministic, phonetic_mapping=phonetic_mapping)
 
@@ -172,6 +173,8 @@ class BreezeTTS(BaseTTS):
         if isinstance(min_segment_chars, bool) or not isinstance(min_segment_chars, int) or min_segment_chars < 0:
             raise ValueError(f"min_segment_chars must be a non-negative integer, got {min_segment_chars!r}")
 
+        self.adapter_path = adapter_path
+        self.adapter_sha256 = None
         self.reference_audio_path = reference_audio
         self.reference_text = reference_text
         self.voice_cloning = reference_audio is not None
@@ -240,6 +243,12 @@ class BreezeTTS(BaseTTS):
             dtype=torch.bfloat16,
             attn_implementation=self.attn_implementation,
         )
+        if self.adapter_path:
+            from ..finetuning.adapter import apply
+
+            self.adapter_sha256 = apply(
+                self.model, self.adapter_path, MODEL_REVISION, self.reference_audio_path, self.reference_text
+            )
         self.model.to(self.device).eval()
         self._apply_generation_config()
 

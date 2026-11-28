@@ -1,0 +1,254 @@
+--- a/training/supervised_example.py
++++ b/training/supervised_example.py
+@@ -1,11 +1,13 @@
+ from __future__ import annotations
+ 
++from functools import lru_cache
++from hashlib import sha256
+ from pathlib import Path
+ from typing import Any
+ 
+ import torch
+ 
+-from breeze_infer.templates import _prepare_one
++from breeze_infer.templates import _encode_prompt_audio, _prepare_one, get_template
+ 
+ IGNORE_INDEX = -100
+ 
+@@ -55,6 +57,12 @@
+     return labels
+ 
+ 
++@lru_cache(maxsize=1)
++def reference_codes(audio_tokenizer, path, checksum):
++    # The content digest invalidates the cached reference when a file changes.
++    return _encode_prompt_audio(audio_tokenizer, path)
++
++
+ def build_supervised_example(
+     tokenizer: Any,
+     audio_tokenizer: Any,
+@@ -63,6 +71,7 @@
+     audio_path: str | Path,
+     transcript: str,
+     speaker: str = "S0",
++    direction: dict | None = None,
+ ) -> dict[str, torch.Tensor]:
+     """Create one teacher-forced text-to-audio example from an exact transcript."""
+ 
+@@ -74,23 +83,36 @@
+         raise ValueError("transcript must not be empty")
+ 
+     prefix = speaker if speaker.startswith("[") else f"[{speaker}]"
+-    prepared = _prepare_one(
+-        tokenizer,
+-        audio_tokenizer,
+-        model_config,
+-        [
+-            {"type": "text", "text": f"{prefix}{transcript}"},
+-            {
+-                "type": "audio",
+-                "audio_path": str(audio_path),
+-                "append_eos": True,
+-            },
+-        ],
+-    )
+-
++    segments = [{"type": "text", "text": f"{prefix}{transcript}"}]
++    if direction is not None:
++        reference = Path(direction["reference_audio"])
++        if reference.samefile(audio_path):
++            raise ValueError("Reference must differ from target audio")
++        request = dict(speaker=speaker, text=transcript, ref_text=direction["reference_text"],
++                       instruction=direction["instruction"], ref_audio_path=str(reference))
++        segments = get_template("ref_edit_tata").build_segments(request)
++        for segment in segments:
++            if segment["type"] == "audio":
++                checksum = sha256(reference.read_bytes()).hexdigest()
++                segment["cached_codes"] = reference_codes(audio_tokenizer, str(reference), checksum)
++    segments.append({"type": "audio", "audio_path": str(audio_path), "append_eos": True})
++    prepared = _prepare_one(tokenizer, audio_tokenizer, model_config, segments)
+     input_ids = prepared["input_ids"]
+     audio_tokens = normalize_audio_tokens(prepared["audio_tokens"])
+-    labels = make_supervised_labels(input_ids, model_config)
++    if direction is None:
++        labels = make_supervised_labels(input_ids, model_config)
++    else:
++        eos = torch.where(input_ids[0] == model_config.audio_eos_token_id)[0]
++        if len(eos) != 2 or eos[-1] != input_ids.shape[1] - 1:
++            raise ValueError("Expected reference and target EOS in order")
++        labels = torch.full_like(input_ids, IGNORE_INDEX)
++        target = input_ids[:, eos[0] + 1:] == model_config.audio_token_id
++        if not target.any():
++            raise ValueError("Target contains no codec frames")
++        labels[:, eos[0] + 1:].masked_fill_(target, model_config.audio_token_id)
++        # The merge helper expands codec labels and inserts EOS targets.
++        # Mark the reference span to suppress both losses after expansion.
++        labels[:, :eos[0] + 1] = -102
+     placeholder_count = int(input_ids.eq(int(model_config.audio_token_id)).sum().item())
+     frame_count = int(audio_tokens.shape[1])
+     if placeholder_count != frame_count:
+--- a/training/real_data.py
++++ b/training/real_data.py
+@@ -21,6 +21,7 @@
+     line_number: int
+     audio: Path
+     text: str
++    direction: dict | None = None
+ 
+ 
+ def sha256_file(path: Path) -> str:
+@@ -49,7 +50,15 @@
+                 raise FileNotFoundError(
+                     f"missing audio at {path}:{line_number}: {audio}"
+                 )
+-            rows.append(ManifestRow(line_number, audio, text))
++            keys = ("instruction", "reference_text", "reference_audio")
++            direction = None
++            if any(key in value for key in keys):
++                if not all(isinstance(value.get(key), str) and value[key].strip() for key in keys):
++                    raise ValueError(f"Incomplete Voice Direction row at {path}:{line_number}")
++                direction = {key: value[key] for key in keys}
++                if sha256_file(Path(direction["reference_audio"])) == sha256_file(audio):
++                    raise ValueError("Reference duplicates target audio")
++            rows.append(ManifestRow(line_number, audio, text, direction))
+     if not rows:
+         raise ValueError(f"manifest is empty: {path}")
+     return rows
+@@ -99,6 +108,7 @@
+             config,
+             audio_path=row.audio,
+             transcript=row.text,
++            direction=row.direction,
+             speaker=speaker,
+         )
+         artifact = split_root / f"{index:06d}.pt"
+@@ -107,6 +117,8 @@
+             {
+                 "index": index,
+                 "manifest_line": row.line_number,
++                "direction": row.direction,
++                "reference_sha256": sha256_file(Path(row.direction["reference_audio"])) if row.direction else None,
+                 "artifact": str(artifact.relative_to(output_root)),
+                 "audio": str(row.audio),
+                 "audio_sha256": sha256_file(row.audio),
+--- a/models/breeze.py
++++ b/models/breeze.py
+@@ -1654,6 +1654,7 @@
+                     depth_decoder_ignore_frames_idxs[1],
+                     1 : self.config.num_codebooks,
+                 ] = -100
++                labels_expanded[labels == -102] = -100
+                 labels = labels_expanded
+ 
+         return {
+--- /dev/null
++++ b/training/rho_probe.py
+@@ -0,0 +1,74 @@
++"""Fit a matched two-example batch and measure correct vs swapped target scores."""
++import argparse
++import json
++from pathlib import Path
++
++import torch
++from qwen_tts import Qwen3TTSTokenizer
++from training.lora import inject_lora
++from training.lora_study import assert_gradient_receipt, gradient_receipt
++from training.model_loading import load_eager_config, load_tokenizer, load_training_model
++from training.real_lora import VARIANT
++from training.supervised_example import build_supervised_example
++
++
++def main():
++    parser = argparse.ArgumentParser()
++    for name in ("model", "examples", "output"):
++        parser.add_argument("--" + name, type=Path, required=True)
++    parser.add_argument("--steps", type=int, required=True)
++    parser.add_argument("--minimum-gap", type=float, required=True)
++    parser.add_argument("--seed", type=int, default=42)
++    args = parser.parse_args()
++    torch.manual_seed(args.seed)
++    rows = json.loads(args.examples.read_text())
++    config = load_eager_config(args.model)
++    tokenizer = load_tokenizer(args.model)
++    codec = Qwen3TTSTokenizer.from_pretrained(str(args.model / "audio_tokenizer"), device_map="cuda:0")
++    batches = []
++    for i, row in enumerate(rows):
++        for direction in (row["instruction"], rows[1-i]["instruction"]):
++            batch = build_supervised_example(tokenizer, codec, config, audio_path=row["audio"],
++                transcript=row["text"], direction=dict(row, instruction=direction))
++            batches.append({k:v.cuda() for k,v in batch.items()})
++    del codec
++    model = load_training_model(args.model, device="cuda:0")
++    model.gradient_checkpointing_enable()
++
++    @torch.no_grad()
++    def gaps():
++        model.eval()
++        scores = []
++        for batch in batches:
++            output = model(**batch, use_cache=False)
++            frames = (batch["labels"] == config.audio_token_id).sum().item()
++            backbone_count = frames + 1
++            depth_count = frames * (config.num_codebooks - 1)
++            scores.append(-float((output.backbone_loss * backbone_count + output.depth_decoder_loss * depth_count)
++                                 / (backbone_count + depth_count)))
++        return [scores[0]-scores[1], scores[2]-scores[3]]
++
++    disabled = gaps()
++    families = inject_lora(model, variant=VARIANT, rank=8, alpha=16, seed=args.seed)
++    optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=2e-4)
++    model.train()
++    for step in range(args.steps):
++        optimizer.zero_grad(set_to_none=True)
++        for batch in batches[::2]:
++            (model(**batch, use_cache=False).loss / 2).backward()
++        if step == 0:
++            gradients = gradient_receipt(model, families)
++            assert_gradient_receipt(gradients)
++        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
++        optimizer.step()
++    enabled = gaps()
++    increase = (sum(enabled) - sum(disabled)) / 2
++    passed = min(enabled) > 0 and increase >= args.minimum_gap
++    args.output.write_text(json.dumps(dict(disabled=disabled, enabled=enabled, increase=increase,
++        minimum=args.minimum_gap, passed=passed, gradients=gradients, steps=args.steps), allow_nan=False))
++    if not passed:
++        raise SystemExit("Paired instruction learning gate failed")
++
++
++if __name__ == "__main__":
++    main()
+--- /dev/null
++++ b/training/tests/test_rho_direction.py
+@@ -0,0 +1,19 @@
++from types import SimpleNamespace
++
++import torch
++
++from models.breeze import BreezeForConditionalGeneration
++
++
++def test_reference_frames_and_eos_are_visible_but_never_supervised():
++    config = SimpleNamespace(num_codebooks=2, audio_token_id=9, audio_eos_token_id=10, codebook_eos_token_id=99)
++    model = SimpleNamespace(config=config, backbone_eos_token_id=100, text_encoder=None,
++        embed_text_tokens=lambda ids: torch.zeros((*ids.shape, 2)),
++        backbone_model=SimpleNamespace(embed_tokens=lambda x: x.float()))
++    ids = torch.tensor([[2,9,10,3,9,9,10]])
++    labels = torch.tensor([[-102,-102,-102,-100,9,9,-100]])
++    codes = torch.tensor([[[5,6],[7,8],[9,10]]])
++    merged = BreezeForConditionalGeneration._merge_input_ids_with_input_values(model,ids,codes,labels)
++    assert merged["inputs_embeds"][0,1].tolist() == [5,6]
++    assert merged["labels"][0,:4].eq(-100).all()
++    assert merged["labels"][0,4:].tolist() == [[7,8],[9,10],[100,-100]]
+--- a/breeze_infer/templates.py
++++ b/breeze_infer/templates.py
+@@ -138,6 +138,8 @@
+ def _resolve_segment_audio_codes(
+     audio_tokenizer: Any, segment: Segment
+ ) -> torch.Tensor:
++    if "cached_codes" in segment:
++        return segment["cached_codes"]
+     audio_path = segment.get("audio_path")
+     if not audio_path:
+         raise ValueError("Audio segment must include audio_path")

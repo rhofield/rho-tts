@@ -68,6 +68,7 @@ class AppState:
         model_config: ModelConfig,
         voice_profile: Optional[VoiceProfile] = None,
         config: Optional[AppConfig] = None,
+        delivery: Optional[dict] = None,
     ) -> BaseTTS:
         """
         Return a cached TTS instance, or create a new one if the
@@ -81,7 +82,7 @@ class AppState:
         """
         cfg = config or self.config
         voice_id = voice_profile.id if voice_profile else None
-        new_key = (voice_id, model_config.id)
+        new_key = (voice_id, model_config.id, tuple(sorted((delivery or {}).items())))
 
         with self._lock:
             if self._active_tts is not None and self._cache_key == new_key:
@@ -145,6 +146,8 @@ class AppState:
                     and voice_profile.reference_text
                 ):
                     kwargs["reference_text"] = voice_profile.reference_text
+
+            kwargs.update(delivery or {})
 
             # Extract auto-sort params before passing to factory
             auto_sort_params = {k: kwargs.pop(k) for k in list(kwargs) if k in _AUTO_SORT_KEYS}

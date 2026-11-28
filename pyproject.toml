@@ -73,6 +73,7 @@ validation = [
 ui = [
     "gradio>=4.0",
 ]
+finetuning = ["soundfile>=0.13"]
 dev = [
     "pytest>=7.0",
     "pytest-cov",
@@ -85,6 +86,7 @@ all = [
 ]
 
 [project.scripts]
+rho-tts = "rho_tts.finetuning.cli:main"
 rho-tts-ui = "rho_tts.ui:launch_ui"
 
 [project.urls]

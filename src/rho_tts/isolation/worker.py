@@ -294,6 +294,13 @@ class Worker:
             if msg_type == SHUTDOWN:
                 logger.info("Shutdown received")
                 break
+            elif msg_type == "breeze_candidate":
+                try:
+                    from ..finetuning.worker import candidate
+                    evidence = candidate(self._tts, **msg["request"])
+                    self._write(RESULT, evidence=evidence)
+                except Exception as exc:
+                    self._write_generation_error(exc)
             elif msg_type == "manifest":
                 self._handle_manifest(msg)
             elif msg_type == GENERATE:

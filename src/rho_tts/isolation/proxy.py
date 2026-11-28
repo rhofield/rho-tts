@@ -84,6 +84,14 @@ class ProviderProxy:
             raise RuntimeError("Provider not initialized")
         return self._sample_rate
 
+    def breeze_candidate(self, **request):
+        if self._provider != "breeze":
+            raise ValueError("A Breeze worker is required")
+        response = self._worker.send("breeze_candidate", request=request)
+        if response.get("type") != RESULT:
+            raise RuntimeError(response.get("message", "Breeze candidate generation failed"))
+        return response["evidence"]
+
     def generation_manifest(self, texts, **kwargs):
         """Resolve configuration in the isolated worker before cache lookup."""
         from ..reproducibility import package_identity
