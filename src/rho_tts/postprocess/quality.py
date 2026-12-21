@@ -48,7 +48,7 @@ WORST_FRACTION = .2
 LISTEN_BELOW = 3.89
 
 _model = None
-_lock = threading.Lock()
+_lock = threading.RLock()
 
 
 def _load():
@@ -60,7 +60,7 @@ def _load():
     return _model
 
 
-def window_scores(samples, rate):
+def window_scores(samples, rate, *, device="cpu", batch_size=1, cancel=None, verify_threshold=None):
     """[(start seconds, UTMOS)] for each 2 s window of mono ``samples`` holding sound."""
     samples = np.asarray(samples, dtype=np.float32)
     if samples.ndim > 1:
@@ -91,12 +91,40 @@ def window_scores(samples, rate):
 
     import torch
 
-    model = _load()
+    if not 1 <= batch_size <= 64:
+        raise ValueError("batch_size must be between 1 and 64")
     scores = []
-    with torch.inference_mode():
-        for start in speech_starts:
-            window = samples[start:start + width]
-            scores.append((start / RATE, round(float(model(torch.from_numpy(window)[None], RATE)), 3)))
+    # The cached model is shared with CPU take ranking. Never move it while
+    # another call is scoring, or hold GPU memory after a finished track.
+    with _lock, torch.inference_mode():
+        model = _load()
+        try:
+            if device != "cpu":
+                model.to(device)
+            for index in range(0, len(speech_starts), batch_size):
+                if cancel:
+                    cancel()
+                group = speech_starts[index:index + batch_size]
+                windows = np.stack([samples[start:start + width] for start in group])
+                result = model(torch.from_numpy(windows).to(device), RATE)
+                values = torch.as_tensor(result).reshape(-1).cpu().tolist()
+                if len(values) != len(group):
+                    raise ValueError("Expected one UTMOS score per window")
+                scores.extend((start / RATE, round(value, 3)) for start, value in zip(group, values))
+        finally:
+            if device != "cpu":
+                model.cpu()
+        # Batched CUDA can shift rounded scores by 0.001. Recheck only
+        # borderline listening decisions using the calibrated CPU path.
+        if device != "cpu" and verify_threshold is not None:
+            for index, (start, value) in enumerate(scores):
+                if abs(value - verify_threshold) <= .0021:
+                    if cancel:
+                        cancel()
+                    offset = speech_starts[index]
+                    window = torch.from_numpy(samples[offset:offset + width][None, :])
+                    original = torch.as_tensor(model(window, RATE)).item()
+                    scores[index] = (start, round(original, 3))
     return scores
 
 

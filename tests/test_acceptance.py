@@ -133,3 +133,13 @@ class TestAcceptance(ContinuityHarness):
         assert Path(attempt['raw_audio']).is_file()
         assert error.value.acceptance['accepted'] is False
         proxy.close()
+
+    def test_timings_follow_individual_attempts_and_decay_rounds(self):
+        candidates(self.tts, [.1, .1])
+        self.tts._validate_sound_decay.side_effect = [(.1, False), (1., True)]
+        result = self.tts.generate('Hello', continuity=ContinuityConfig())
+        for row in result.acceptance['rounds']:
+            assert row['timings_s']['decay'] >= 0
+            times = row['segments'][0]['attempts'][0]['timings_s']
+            assert set(times) == {'generate_wait', 'accent', 'text', 'continuity'}
+            assert min(times.values()) >= 0

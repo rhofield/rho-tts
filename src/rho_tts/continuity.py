@@ -215,7 +215,12 @@ class ContinuityValidator:
             voice = list(self.previous)
             if sum(map(len, voice)) < WINDOW_SECONDS * _RATE and self.reference is not None:
                 voice.insert(0, self.reference)
-            prosody = voice_features(np.concatenate(voice)) if voice else None
+            # For a full-length predecessor, the anchor and the adjacent
+            # comparison use exactly the same signal. Compute pYIN only once.
+            if len(voice) == 1 and self.previous:
+                prosody = self._last_voice()
+            else:
+                prosody = voice_features(np.concatenate(voice)) if voice else None
             self._anchor = (self.previous, embedding, level, seconds, prosody)
         return self._anchor[1:]
 
