@@ -14,6 +14,7 @@ import random
 import shutil
 import tempfile
 import traceback
+from time import perf_counter
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Callable, Dict, Generator, List, Optional, Tuple, Union
@@ -36,6 +37,14 @@ _SUPPORTED_FORMATS = {"wav", "mp3", "flac", "ogg"}
 
 # Default phonetic mapping - users can override via constructor
 DEFAULT_PHONETIC_MAPPING: Dict[str, str] = {}
+
+
+def _timed(timings, name, call, *args):
+    start = perf_counter()
+    try:
+        return call(*args)
+    finally:
+        timings[name] = round(perf_counter() - start, 6)
 
 
 class BaseTTS(ABC):
@@ -918,8 +927,13 @@ class BaseTTS(ABC):
 
                         logger.info(f"    Iteration {iteration + 1}: seed {seed}")
 
+                        timings = {}
                         try:
-                            audio = self._level_segment(self._generate_audio(segment))
+                            # Includes time waiting for prefetched audio. Parallel
+                            # decoder work must not be summed across batch rows.
+                            raw = _timed(timings, 'generate_wait', self._generate_audio, segment)
+                            audio = self._level_segment(raw)
+                            del raw
                             last_audio = audio
                         except ValueError:
                             raise  # config error — don't retry
@@ -928,19 +942,19 @@ class BaseTTS(ABC):
                                 logger.error(f"    Segment {seg_idx + 1} OOM: {e}")
                                 if torch.cuda.is_available():
                                     torch.cuda.empty_cache()
-                                accepted_attempts.append(dict(attempt=iteration + 1, seed=seed, rejection_reasons=[str(e)], validators={}))
+                                accepted_attempts.append(dict(attempt=iteration + 1, seed=seed, timings_s=timings, rejection_reasons=[str(e)], validators={}))
                                 continue
                             raise
                         except Exception as e:
                             logger.warning(f"    Segment {seg_idx + 1}: generation error ({e})")
-                            accepted_attempts.append(dict(attempt=iteration + 1, seed=seed, rejection_reasons=[str(e)], validators={}))
+                            accepted_attempts.append(dict(attempt=iteration + 1, seed=seed, timings_s=timings, rejection_reasons=[str(e)], validators={}))
                             continue
 
                         # Skip validation when max_iterations == 1
                         if self.max_iterations == 1 and not self.strict_validation and validator is None:
                             raw_path = os.path.join(evidence_dir, f"{idx}-{decay_attempt}-{seg_idx}-{iteration}.wav")
                             self._save_wav(raw_path, audio.cpu().reshape(1, -1), self.sample_rate)
-                            selected_record = dict(attempt=iteration + 1, seed=seed, raw_audio=raw_path,
+                            selected_record = dict(attempt=iteration + 1, seed=seed, timings_s=timings, raw_audio=raw_path,
                                 validators={name: dict(status='unavailable', reason='Validation skipped')
                                             for name in ('accent', 'text', 'continuity')},
                                 rejection_reasons=['Validation skipped'])
@@ -979,7 +993,7 @@ class BaseTTS(ABC):
                                 save_wav = save_wav.unsqueeze(0)
                             self._save_wav(temp_path, save_wav, self.sample_rate)
 
-                            drift_prob, is_voice_ok = self._validate_accent_drift(temp_path)
+                            drift_prob, is_voice_ok = _timed(timings, 'accent', self._validate_accent_drift, temp_path)
                             if drift_prob is not None:
                                 self._auto_sort_audio(temp_path, drift_prob)
                             ranked_drift = drift_prob if drift_prob is not None else float("inf")
@@ -990,7 +1004,7 @@ class BaseTTS(ABC):
                             comparison = None
 
                             if is_voice_ok:
-                                is_text_ok, text_sim, transcribed = self._validate_text_match(
+                                is_text_ok, text_sim, transcribed = _timed(timings, 'text', self._validate_text_match,
                                     temp_path, segment
                                 )
                                 logger.info(
@@ -1007,7 +1021,7 @@ class BaseTTS(ABC):
                             if validator:
                                 if token.is_cancelled():
                                     raise CancelledException("Cancelled before continuity validation")
-                                comparison, features = validator.evaluate(audio, self.sample_rate)
+                                comparison, features = _timed(timings, 'continuity', validator.evaluate, audio, self.sample_rate)
                                 if token.is_cancelled():
                                     raise CancelledException("Cancelled after continuity validation")
                                 continuity_ok = comparison["passed"]
@@ -1037,7 +1051,7 @@ class BaseTTS(ABC):
                                 checks['text'] = dict(checks['text'], status='skipped', reason='accent failed')
                             rejection_reasons = [f"{name} {'failed' if check['status'] == 'fail' else check['status']}" for name, check in checks.items()
                                                  if check['status'] not in ('pass', 'skipped') and (name != 'continuity' or validator)]
-                            record = dict(attempt=iteration + 1, seed=seed, raw_audio=temp_path,
+                            record = dict(attempt=iteration + 1, seed=seed, timings_s=timings, raw_audio=temp_path,
                                           validators=checks, rejection_reasons=rejection_reasons)
                             accepted_attempts.append(record)
                             if validator:
@@ -1074,7 +1088,7 @@ class BaseTTS(ABC):
                         except CancelledException:
                             raise
                         except Exception as exc:
-                            accepted_attempts.append(dict(attempt=iteration + 1, seed=seed,
+                            accepted_attempts.append(dict(attempt=iteration + 1, seed=seed, timings_s=timings,
                                 raw_audio=temp_path, rejection_reasons=[str(exc)],
                                 validators=dict(
                                     accent=dict(status=('pass' if is_voice_ok else 'fail') if drift_prob is not None else 'unavailable', score=drift_prob),
@@ -1169,7 +1183,8 @@ class BaseTTS(ABC):
                     )
 
                 # Validate sound decay on the full post-processed audio
-                decay_ratio, is_decay_ok = self._validate_sound_decay(final_audio)
+                decay_ratio, is_decay_ok = _timed(rounds[-1].setdefault('timings_s', {}), 'decay',
+                                                  self._validate_sound_decay, final_audio)
                 logger.info(
                     f"  Item {idx + 1} sound decay ratio: {decay_ratio:.3f} "
                     f"(threshold: {decay_thresh})"
